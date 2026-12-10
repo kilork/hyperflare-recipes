@@ -68,6 +68,10 @@ defaulting to thinking enabled with `high` effort (`low`, `high`, `xhigh`,
     SM120/SM121 (enables TP1 and TP2 on standard checkpoints, and rate-grouped
     TrellisMX P8 offload / canonical multi-TP LCM sharing when a snapshot-local
     TrellisMX sidecar is present).
+  - `--host-embed-tokens`: keep the token embedding table in pinned host memory
+    and stage active token slices via `host_embedding` to reclaim ~1.23 GiB/rank
+    of VRAM on tight-VRAM resident topologies (default off; enabled automatically
+    by `DeepSeek41TP3Policy` for SM120 TP3 single-host resident PCIe exports).
   - `--resident-max-concurrency N`: decouple resident deployment max concurrency
     from offloaded deployment concurrency during unified multi-TP exports (for
     example `--max-concurrency 16 --resident-max-concurrency 32` on unified
@@ -81,7 +85,7 @@ defaulting to thinking enabled with `high` effort (`low`, `high`, `xhigh`,
   CLI flags:
   - *SM120 TP3 all-resident (implemented; locked-environment qualification open in [docs/TODO.txt](../TODO.txt)):*
     reclaims VRAM via zero-replication attention weight gather, host-staged
-    vision/Markov/Engram staging, and per-layer staged compilation so
+    embeddings/vision/Markov/Engram staging, and per-layer staged compilation so
     all 384 routed experts fit resident without offload.
   - *SM120 TP4 high-concurrency (text serving qualified at TP4; higher concurrency and packed-prefill / vocabulary-parallel combinations tracked in [docs/TODO.txt](../TODO.txt)):*
     supports up to C=64 with packed prefill and vocabulary-parallel sampling.

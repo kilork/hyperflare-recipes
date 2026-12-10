@@ -165,11 +165,15 @@ class ModelWeights:
              vocabulary_parallel_sampling=False, engram_full_projection=None,
              row_shard_attention=False, tiered_packer=None, share_expert_slabs=False,
              steering_sidecar=None, lcm_shards=None, trellismx_source=_UNSET,
-             host_allocator=None, policy=None, peers=None):
+             host_embed_tokens=False, host_allocator=None, policy=None, peers=None):
         config = ModelConfig.load(manifest.metadata_path)
         if row_shard_attention and shard.world_size > 1:
             config.require_planned_attention_schedule()
         mem = None if policy is None else policy.memory
+        park_embedding = bool(
+            (host_embed_tokens or (mem is not None and mem.embed_host))
+            and host_allocator is not None
+        )
         park_vision = bool(mem is not None and mem.vision_host and host_allocator is not None)
         park_markov = host_allocator if (mem is not None and mem.markov_embed_host and host_allocator is not None) else None
         zero_rep_attention = bool(mem is not None and mem.zero_rep_attention)
@@ -185,7 +189,14 @@ class ModelWeights:
                                  policy=policy,
                                  row_shard_attention=row_shard_attention,
                                  peers=peers) as loader:
-            embedding, norm = loader.load_tensors(("embed.weight", "norm.weight"))
+            if park_embedding:
+                with _parking_pool():
+                    embedding = _park_on_host(
+                        host_allocator, "embed.weight", loader.load_tensor("embed.weight", temporary=True),
+                    )
+                norm = loader.load_tensor("norm.weight")
+            else:
+                embedding, norm = loader.load_tensors(("embed.weight", "norm.weight"))
             if config.vision is not None and park_vision:
                 vision = {}
                 with _parking_pool():
@@ -200,7 +211,7 @@ class ModelWeights:
                         vision[name] = loader.load_tensor(name, temporary=False)
             else:
                 vision = None
-            if park_vision and torch.device(device).type == "cuda":
+            if (park_embedding or park_vision) and torch.device(device).type == "cuda":
                 torch.cuda.empty_cache()
             head = loader.load_padded_tensor("head.weight", rows=shard.padded_partition(129280, alignment=64))
             layers = tuple(loader.load_layer(i) for i in range(config.layers))

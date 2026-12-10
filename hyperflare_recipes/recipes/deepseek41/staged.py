@@ -83,8 +83,13 @@ from .attention import AttentionGeometry, AttentionIndices, CompressionGeometry,
 from .decoder import (
     _PacedPendingMlpB,
     _collapse_and_normalize,
+    _emit_host_embed_signal,
+    _join_host_embed_half_copy,
     _mean_four_streams_bf16,
+    _staged_host_embed_supports_split,
+    _start_host_embed_half_copy,
     allocate_mma_pads,
+    initial_mix,
 )
 from .draft_feedback import concatenate_stream_means
 from .engram import _engram_order_after
@@ -951,6 +956,7 @@ def _layer_structural_signature(
     has_engram_s1_in: bool = False,
     has_engram_s1_out: bool = False,
     has_engram_proj_out: bool = False,
+    is_host_embed_signal: bool = False,
     prev_defer_mlp_b: bool = False,
     prev_pace_mlp_b: bool = False,
     prev_pace_mlp_b_zero_copy: bool = False,
@@ -1071,6 +1077,7 @@ def _layer_structural_signature(
         bool(has_engram_s1_in),
         bool(has_engram_s1_out),
         bool(has_engram_proj_out),
+        bool(is_host_embed_signal),
         bool(has_next_wg),
         bool(wg_cur_static_wob),
         bool(wg_next_static_wob),
@@ -1230,6 +1237,33 @@ def _run_decoder_prologue_and_l0(
     else:
         release_anchor = None
 
+    staged_host_rows = getattr(decoder, "staged_host_rows", None)
+    host_rows_task = (
+        getattr(decoder, "_host_rows_task", None)
+        if (not getattr(decoder, "row_shard_dma", False) and staged_host_rows is None)
+        else None
+    )
+    host_embed_pending = None
+    if host_rows_task is not None:
+        embed_tokens = (
+            metadata.token_ids.clamp(0, decoder.weights.embedding.shape[0] - 1)
+            if decoder.vision is not None
+            else metadata.token_ids
+        )
+        embed_live = metadata.live_counts[:1]
+        host_embed_out = torch.empty(
+            (decoder.host_rows.rows, decoder.weights.embedding.shape[1]),
+            dtype=decoder.weights.embedding.dtype,
+            device=dev,
+        )
+        launch_anchor = (
+            release_anchor
+            if isinstance(release_anchor, torch.Tensor)
+            else (raw_history if isinstance(raw_history, torch.Tensor) else embed_tokens)
+        )
+        host_rows_task.launch(launch_anchor, [embed_tokens, embed_live], [host_embed_out])
+        host_embed_pending = (embed_tokens, embed_live, host_embed_out)
+
     hoisted_l0_engram = None
     layer0 = decoder.layers[0]
     if getattr(decoder, "hoist_decode_l1_engram", False) and decoder.mode in ("decode", "verify"):
@@ -1245,7 +1279,11 @@ def _run_decoder_prologue_and_l0(
                 if isinstance(release_anchor, torch.Tensor)
                 else (raw_history if isinstance(raw_history, torch.Tensor) else metadata.token_ids)
             )
-            l0_tokens = int(metadata.token_ids.shape[0])
+            l0_tokens = (
+                int(decoder.host_rows.rows)
+                if getattr(decoder, "host_rows", None) is not None and hasattr(decoder.host_rows, "rows")
+                else int(metadata.token_ids.shape[0])
+            )
             if getattr(layer0, "engram_side", None) is not None:
                 hoisted_l0_engram = layer0.engram_side.start_side(engram_anchor, metadata, tokens=l0_tokens)
             elif getattr(layer0, "engram_side_post_megakernel", None) is not None:
@@ -1258,20 +1296,43 @@ def _run_decoder_prologue_and_l0(
                 )
 
     has_image_mask = any(layer.has_image_mask for layer in decoder.layers)
-    incoming, pre_mix = _unpack_embed_incoming(decoder, metadata)
+    if host_embed_pending is None:
+        incoming, pre_mix = _unpack_embed_incoming(decoder, metadata)
     emit_fused_aux = bool(
         dev.type == "cuda"
         and decoder.mode in ("decode", "verify")
         and isinstance(decoder.window_metadata, AttentionIndices)
     )
     if emit_fused_aux:
+        emit_pre_mix = bool(
+            host_embed_pending is not None
+            and host_embed_pending[2].shape[0] == metadata.positions.numel()
+        )
         indices = decoder.window_metadata(
             metadata,
             emit_image_mask=has_image_mask,
-            emit_pre_mix=False,
+            emit_pre_mix=emit_pre_mix,
         )
     else:
         indices = decoder.window_metadata(metadata)
+
+    if host_embed_pending is not None:
+        embed_tokens, embed_live, host_embed_out = host_embed_pending
+        pre_mix = (
+            indices.pre_mix
+            if (isinstance(indices, AttentionGeometry) and indices.pre_mix is not None)
+            else initial_mix(host_embed_out.shape[0], dev, functional=decoder.glue_pass2)
+        )
+        join_dep = (
+            indices.window_lengths
+            if isinstance(indices, AttentionGeometry)
+            else (raw_history if isinstance(raw_history, torch.Tensor) else pre_mix)
+        )
+        host_rows_task.join(join_dep, [embed_tokens, embed_live], [host_embed_out])
+        if decoder.vision is not None:
+            decoder.vision.inject(metadata, host_embed_out)
+        residual = host_embed_out[:, None, :].expand(-1, 4, -1).contiguous()
+        incoming = (residual,)
 
     staging = decoder.allocate_staging(dev)
     image_mask = (
@@ -3356,6 +3417,7 @@ def _build_verify_or_packed_stages(
             len(mma_pad_specs),
             bool(getattr(decoder, "defer_l15_engram_publish", False)),
             bool(getattr(decoder, "hoist_decode_l1_engram", False)),
+            getattr(decoder, "_host_rows_task", None) is not None,
             bool(getattr(decoder, "concatenated_feedback", False)),
             bool(getattr(decoder, "fused_feedback", False)),
             len(verify_r2_comp_layers),
@@ -3408,6 +3470,7 @@ def _build_verify_or_packed_stages(
             len(mma_pad_specs),
             bool(getattr(decoder, "defer_l15_engram_publish", False)),
             bool(getattr(decoder, "hoist_decode_l1_engram", False)),
+            getattr(decoder, "_host_rows_task", None) is not None,
             bool(getattr(decoder, "concatenated_feedback", False)),
             bool(getattr(decoder, "fused_feedback", False)),
             len(verify_r2_comp_layers),
@@ -3549,6 +3612,7 @@ def _build_verify_or_packed_stages(
         geom_layout.has_image_mask,
         len(mma_pad_specs),
         bool(getattr(decoder, "defer_l15_engram_publish", False)),
+        getattr(decoder, "_host_rows_task", None) is not None,
         bool(getattr(decoder, "concatenated_feedback", False)),
         bool(getattr(decoder, "fused_feedback", False)),
         len(verify_r2_comp_layers),
@@ -4304,6 +4368,7 @@ class StagedNonDmaGenerationForward(_StagedForwardBase):
                 getattr(decoder.table_requests, "lookahead_inputs", None) is not None,
                 getattr(decoder, "vision", None) is not None,
                 bool(getattr(decoder, "defer_l15_engram_publish", False)),
+                getattr(decoder, "_host_rows_task", None) is not None,
                 bool(getattr(decoder, "concatenated_feedback", False)),
                 bool(getattr(decoder, "fused_feedback", False)),
                 _layer_structural_signature(enc_layers[0], in_mode="single", out_mode=l0_out_mode),
@@ -4490,6 +4555,7 @@ class StagedNonDmaGenerationForward(_StagedForwardBase):
             getattr(decoder, "vision", None) is not None,
             bool(getattr(decoder, "defer_l15_engram_publish", False)),
             bool(getattr(decoder, "hoist_decode_l1_engram", False)),
+            getattr(decoder, "_host_rows_task", None) is not None,
             bool(getattr(decoder, "concatenated_feedback", False)),
             bool(getattr(decoder, "fused_feedback", False)),
             _layer_structural_signature(decoder.layers[0], in_mode="single", out_mode=l0_out_mode),
@@ -5023,7 +5089,7 @@ def _unpack_engram_l1_state(args: tuple, pos: int, layout: _EngramL1PayloadLayou
 
 
 class _RowShardStemStage:
-    """Row-sharded DMA stem: ``batch.validate + batch.begin + embed + window_metadata + shard_inputs + L0``."""
+    """Row-sharded DMA stem: ``batch.validate + batch.begin + host_embed + window_metadata + shard_inputs + L0``."""
 
     def __init__(
         self,
@@ -5088,6 +5154,43 @@ class _RowShardStemStage:
             raise ValueError("steering-enabled decoder requires per-token scale metadata")
         dev = metadata.token_ids.device
 
+        staged_host_rows = getattr(decoder, "staged_host_rows", None)
+        use_split_host_embed = bool(
+            getattr(decoder, "row_shard_dma", False)
+            and staged_host_rows is not None
+            and getattr(decoder, "host_embed_split_h2d", False)
+            and _staged_host_embed_supports_split(staged_host_rows)
+        )
+        copy_stream_obj = getattr(decoder, "_host_embed_copy_stream", None)
+        use_async_copy_stream = bool(
+            use_split_host_embed
+            and dev.type == "cuda"
+            and copy_stream_obj is not None
+            and isinstance(getattr(staged_host_rows, "stage", None), torch.Tensor)
+            and hasattr(staged_host_rows, "handle")
+        )
+        copy_stream_h = copy_stream_obj.stream_handle if use_async_copy_stream else 0
+        raw_a = None
+        if use_split_host_embed:
+            s_tok = decoder.shard_tokens
+            if use_async_copy_stream:
+                raw_a = torch.empty(
+                    (s_tok, staged_host_rows.stage.shape[1]),
+                    dtype=staged_host_rows.stage.dtype,
+                    device=dev,
+                )
+                _start_host_embed_half_copy(
+                    staged_host_rows.stage[:s_tok],
+                    raw_a,
+                    metadata.token_ids,
+                    staged_host_rows.handle,
+                    copy_stream_h,
+                    True,
+                    bool(staged_host_rows.host_vmm),
+                )
+            else:
+                raw_a = staged_host_rows.copy_half_a(s_tok, device=dev)
+
         defer_l15_publish = bool(getattr(decoder, "defer_l15_engram_publish", False))
         if defer_l15_publish:
             raw_history = decoder.table_requests.publish_first_layer(metadata)
@@ -5097,15 +5200,28 @@ class _RowShardStemStage:
         weight_gather = getattr(decoder, "weight_gather", None)
         weight_channel_token = None
         cur_pending_w = None
+        defer_l0_qb_to_h2d_done = bool(
+            use_split_host_embed
+            and use_async_copy_stream
+            and weight_gather is not None
+            and getattr(decoder, "decollide_l0_h2d", False)
+            and (
+                not getattr(decoder, "l0_decouple_qb", False)
+                or getattr(decoder, "decollide_l0_qb_h2d", False)
+            )
+            and getattr(self.layer0, "row_shard_dma", False)
+        )
         if weight_gather is not None:
             weight_channel_token = torch.empty(1, dtype=torch.int32, device=dev)
-            start_l0 = getattr(weight_gather, "start_qb", None)
-            if start_l0 is None:
-                start_l0 = weight_gather.start_all
-            cur_pending_w = start_l0(0, [metadata.token_ids], channel_token=weight_channel_token)
+            if not defer_l0_qb_to_h2d_done:
+                start_l0 = getattr(weight_gather, "start_qb", None)
+                if start_l0 is None:
+                    start_l0 = weight_gather.start_all
+                cur_pending_w = start_l0(0, [metadata.token_ids], channel_token=weight_channel_token)
 
         has_image_mask = self.has_image_mask
-        incoming, pre_mix = _unpack_embed_incoming(decoder, metadata)
+        if not use_split_host_embed:
+            incoming, pre_mix = _unpack_embed_incoming(decoder, metadata)
         indices = decoder.window_metadata(metadata)
 
         shard_inputs = None
@@ -5172,6 +5288,90 @@ class _RowShardStemStage:
             )
 
         deferred_src_b = None
+        deferred_signal_layer = -1
+        host_embed_signaled = False
+        if use_split_host_embed:
+            s_tok = decoder.shard_tokens
+            target_sig = int(getattr(decoder, "host_embed_signal_layer", -1))
+            if target_sig >= 0 and self.enc_count > 0:
+                deferred_signal_layer = min(target_sig, self.enc_count - 1)
+            setup_dep = (
+                indices.window_lengths
+                if isinstance(indices, AttentionGeometry)
+                else (raw_history if isinstance(raw_history, torch.Tensor) else metadata.token_ids)
+            )
+            if use_async_copy_stream:
+                _join_host_embed_half_copy(raw_a, setup_dep, copy_stream_h)
+            if defer_l0_qb_to_h2d_done:
+                start_l0 = getattr(weight_gather, "start_qb", None)
+                if start_l0 is None:
+                    start_l0 = weight_gather.start_all
+                cur_pending_w = start_l0(0, [raw_a], channel_token=weight_channel_token)
+            res_a = staged_host_rows.expand_half(
+                raw_a, streams=4, live_counts=metadata.live_counts[:1], offset=decoder.shard_offset_a
+            )
+            if decoder.vision is not None:
+                decoder.vision.inject_rows(metadata, res_a, decoder.shard_rows_a)
+            raw_a = None
+            if use_async_copy_stream:
+                decollide_l0 = bool(
+                    (getattr(decoder, "decollide_l0_h2d", False) or getattr(decoder, "l0_decouple_qb", False))
+                    and weight_gather is not None
+                    and getattr(self.layer0, "row_shard_dma", False)
+                )
+                raw_b_holder: list[torch.Tensor | None] = [None]
+
+                def _start_src_b(anchor_tensor):
+                    if raw_b_holder[0] is not None:
+                        return
+                    raw_b = torch.empty(
+                        (s_tok, staged_host_rows.stage.shape[1]),
+                        dtype=staged_host_rows.stage.dtype,
+                        device=dev,
+                    )
+                    raw_b_holder[0] = raw_b
+                    _start_host_embed_half_copy(
+                        staged_host_rows.stage[s_tok : 2 * s_tok],
+                        raw_b,
+                        anchor_tensor,
+                        staged_host_rows.handle,
+                        copy_stream_h,
+                        False,
+                        bool(staged_host_rows.host_vmm),
+                    )
+
+                if not decollide_l0:
+                    _start_src_b(res_a)
+            else:
+                decollide_l0 = False
+                _start_src_b = None
+                raw_b_holder = [staged_host_rows.copy_half_b(s_tok, device=dev)]
+
+            def _materialize_src_b(dep_tensor):
+                nonlocal host_embed_signaled
+                if use_async_copy_stream and raw_b_holder[0] is None and _start_src_b is not None:
+                    _start_src_b(dep_tensor)
+                raw_b = raw_b_holder[0]
+                raw_b_holder[0] = None
+                if use_async_copy_stream:
+                    _join_host_embed_half_copy(raw_b, dep_tensor, copy_stream_h)
+                res_b = staged_host_rows.expand_half(
+                    raw_b, streams=4, live_counts=metadata.live_counts[:1], offset=decoder.shard_offset_b
+                )
+                if decoder.vision is not None:
+                    decoder.vision.inject_rows(metadata, res_b, decoder.shard_rows_b)
+                raw_b = None
+                if deferred_signal_layer < 0 and not host_embed_signaled:
+                    _emit_host_embed_signal(staged_host_rows, res_b)
+                    host_embed_signaled = True
+                return res_b
+
+            pre_mix = (
+                initial_mix(s_tok, dev, functional=decoder.glue_pass2),
+                initial_mix(s_tok, dev, functional=decoder.glue_pass2),
+            )
+            incoming = (res_a, None)
+            deferred_src_b = (_start_src_b, _materialize_src_b) if decollide_l0 else _materialize_src_b
 
         image_mask = torch.ops.flare.snapshot(metadata.token_ids >= 129280) if has_image_mask else None
 
@@ -5271,6 +5471,11 @@ class _RowShardStemStage:
         )
         _rs_store_outgoing(incoming, pre_mix, cf, out_mode=self.l0_out_mode)
 
+        if use_split_host_embed and deferred_signal_layer == 0 and not host_embed_signaled:
+            sig_dep = next((t for t in incoming if isinstance(t, torch.Tensor)), None)
+            _emit_host_embed_signal(staged_host_rows, sig_dep)
+            host_embed_signaled = True
+
         if defer_l15_publish:
             l15_anchor = next((t for t in incoming if isinstance(t, torch.Tensor)), None)
             decoder.table_requests.publish_remaining_layers(metadata, raw_history, anchor=l15_anchor)
@@ -5331,6 +5536,7 @@ class _RowShardLayerStage:
         cur_woa_waited: bool,
         early_woa_out: bool,
         eng_l1_layout: _EngramL1PayloadLayout | None,
+        staged_host_rows_for_signal=None,
     ):
         self.layer = layer
         self.bound_wg = bound_wg
@@ -5352,6 +5558,7 @@ class _RowShardLayerStage:
         self.cur_woa_waited = bool(cur_woa_waited)
         self.early_woa_out = bool(early_woa_out)
         self.eng_l1_layout = eng_l1_layout
+        self.staged_host_rows_for_signal = staged_host_rows_for_signal
 
     def __call__(self, *args):
         pos = 0
@@ -5449,6 +5656,10 @@ class _RowShardLayerStage:
             if new_sel_b is not None and new_sel_b is not sel_b_dst:
                 sel_b_dst.copy_(new_sel_b)
 
+        if self.staged_host_rows_for_signal is not None:
+            sig_dep = next((t for t in out_incoming if isinstance(t, torch.Tensor)), None)
+            _emit_host_embed_signal(self.staged_host_rows_for_signal, sig_dep)
+
         return None
 
 
@@ -5486,6 +5697,8 @@ class _RowShardEngramPairStage:
         engram_project_a,
         expected_chunks_b: int,
         use_gather_b: bool,
+        staged_host_rows_signal_a=None,
+        staged_host_rows_signal_b=None,
     ):
         self.layer_a = layer_a
         self.layer_b = layer_b
@@ -5515,6 +5728,8 @@ class _RowShardEngramPairStage:
         self.engram_project_a = engram_project_a
         self.expected_chunks_b = int(expected_chunks_b)
         self.use_gather_b = bool(use_gather_b)
+        self.staged_host_rows_signal_a = staged_host_rows_signal_a
+        self.staged_host_rows_signal_b = staged_host_rows_signal_b
 
     def __call__(self, *args):
         pos = 0
@@ -5622,6 +5837,9 @@ class _RowShardEngramPairStage:
             token_scale=metadata.steering_scale,
             **kw_a,
         )
+        if self.staged_host_rows_signal_a is not None:
+            sig_dep = next((t for t in incoming if isinstance(t, torch.Tensor)), None)
+            _emit_host_embed_signal(self.staged_host_rows_signal_a, sig_dep)
 
         kw_b: dict[str, object] = {
             "out_mlp_a": cf["mlp_a"],
@@ -5686,6 +5904,10 @@ class _RowShardEngramPairStage:
                 sel_a_dst.copy_(new_sel_a)
             if new_sel_b is not None and new_sel_b is not sel_b_dst:
                 sel_b_dst.copy_(new_sel_b)
+
+        if self.staged_host_rows_signal_b is not None:
+            sig_dep = next((t for t in out_incoming if isinstance(t, torch.Tensor)), None)
+            _emit_host_embed_signal(self.staged_host_rows_signal_b, sig_dep)
 
         return None
 
@@ -6212,6 +6434,19 @@ class StagedRowShardPrefillForward(_StagedForwardBase):
         eng_l1_layout, eng_l1_specs = _infer_engram_l1_layout(decoder, dev, policy=self._policy)
         l0_out_mode = _row_shard_out_mode(enc_layers[0])
 
+        staged_host_rows = getattr(decoder, "staged_host_rows", None)
+        use_split_host_embed = bool(
+            getattr(decoder, "row_shard_dma", False)
+            and staged_host_rows is not None
+            and getattr(decoder, "host_embed_split_h2d", False)
+            and _staged_host_embed_supports_split(staged_host_rows)
+        )
+        deferred_signal_layer = -1
+        if use_split_host_embed:
+            target_sig = int(getattr(decoder, "host_embed_signal_layer", -1))
+            if target_sig >= 0:
+                deferred_signal_layer = min(target_sig, enc_count - 1)
+
         has_lookahead = getattr(decoder.table_requests, "lookahead_inputs", None) is not None
         stem_writes: list[tuple[str, int]] = [
             ("rs_carry", rs_carry_layout.tensor_count),
@@ -6242,6 +6477,8 @@ class StagedRowShardPrefillForward(_StagedForwardBase):
             wg_alloc_woa,
             early_woa_modes[0],
             has_lookahead,
+            use_split_host_embed,
+            deferred_signal_layer == 0,
             bool(getattr(decoder, "defer_l15_engram_publish", False)),
             bool(getattr(decoder, "decollide_l0_h2d", False)),
             bool(getattr(decoder, "l0_decouple_qb", False)),
@@ -6340,6 +6577,7 @@ class StagedRowShardPrefillForward(_StagedForwardBase):
                     layer_a,
                     in_mode=prev_out_mode,
                     out_mode=out_mode_a,
+                    is_host_embed_signal=(deferred_signal_layer == idx),
                     prev_defer_mlp_b=bool(getattr(prev_layer, "defer_mlp_b", False)),
                     prev_pace_mlp_b=bool(getattr(prev_layer, "pace_mlp_b", False)),
                     prev_pace_mlp_b_zero_copy=bool(getattr(prev_layer, "pace_mlp_b_zero_copy", False)),
@@ -6354,6 +6592,7 @@ class StagedRowShardPrefillForward(_StagedForwardBase):
                     layer_b,
                     in_mode=out_mode_a,
                     out_mode=out_mode_b,
+                    is_host_embed_signal=(deferred_signal_layer == idx + 1),
                     prev_defer_mlp_b=bool(getattr(layer_a, "defer_mlp_b", False)),
                     prev_pace_mlp_b=bool(getattr(layer_a, "pace_mlp_b", False)),
                     prev_pace_mlp_b_zero_copy=bool(getattr(layer_a, "pace_mlp_b_zero_copy", False)),
@@ -6427,6 +6666,8 @@ class StagedRowShardPrefillForward(_StagedForwardBase):
                             engram_project_a=eng_proj_a,
                             expected_chunks_b=exp_chunks,
                             use_gather_b=use_gather,
+                            staged_host_rows_signal_a=staged_host_rows if deferred_signal_layer == idx else None,
+                            staged_host_rows_signal_b=staged_host_rows if deferred_signal_layer == idx + 1 else None,
                         ),
                         example_args=tuple(ex_args),
                         variant=enc_variant,
@@ -6477,6 +6718,7 @@ class StagedRowShardPrefillForward(_StagedForwardBase):
                     layer,
                     in_mode=prev_out_mode,
                     out_mode=out_mode,
+                    is_host_embed_signal=(deferred_signal_layer == idx),
                     prev_defer_mlp_b=bool(getattr(prev_layer, "defer_mlp_b", False)),
                     prev_pace_mlp_b=bool(getattr(prev_layer, "pace_mlp_b", False)),
                     prev_pace_mlp_b_zero_copy=bool(getattr(prev_layer, "pace_mlp_b_zero_copy", False)),
@@ -6520,6 +6762,7 @@ class StagedRowShardPrefillForward(_StagedForwardBase):
                         cur_woa_waited=(in_woa == "rep"),
                         early_woa_out=(out_woa != "none"),
                         eng_l1_layout=eng_l1_layout if has_eng_l1 else None,
+                        staged_host_rows_for_signal=staged_host_rows if deferred_signal_layer == idx else None,
                     ),
                     example_args=tuple(ex_args),
                     variant=enc_variant,

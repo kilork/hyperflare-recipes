@@ -171,6 +171,16 @@ class DeepSeek41Parameters(RecipeParameters):
              " short and prefix-warmed prompt bursts",
         status_label=lambda v: "packed prefill" if v else None,
     )
+    host_embed_tokens: bool = param(
+        False,
+        flag="--host-embed-tokens",
+        group="advanced options",
+        scope=ParameterScope.TARGET_WEIGHT,
+        default_label="device",
+        help="keep embed_tokens in mapped pinned host RAM (~1.23 GiB VRAM saved per rank)",
+        status_label=lambda v: "host embed_tokens" if v else None,
+        in_dict=False,
+    )
     resident_max_concurrency: int | None = param(
         None,
         flag="--resident-max-concurrency",
@@ -226,6 +236,8 @@ class DeepSeek41Parameters(RecipeParameters):
             raise TypeError("row_shard_attention must be a boolean")
         if type(self.packed_prefill) is not bool:
             raise TypeError("packed_prefill must be a boolean")
+        if type(self.host_embed_tokens) is not bool:
+            raise TypeError("host_embed_tokens must be a boolean")
         if self.resident_max_concurrency is not None and (
             isinstance(self.resident_max_concurrency, bool)
             or not isinstance(self.resident_max_concurrency, int)
@@ -271,6 +283,7 @@ class DeepSeek41Parameters(RecipeParameters):
             row_shard_attention=self.row_shard_attention,
             packed_prefill=self.packed_prefill,
             vocabulary_parallel_sampling=self.vocabulary_parallel_sampling,
+            host_embed_tokens=self.host_embed_tokens,
             stream_overlap=self.stream_overlap.enabled,
             dspark=spec is not None,
             mtp_only=bool(spec and spec.mtp_only),

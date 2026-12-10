@@ -1574,6 +1574,10 @@ class _FakeRowShardDecoder:
         self.shard_rows_b = torch.arange(half_tokens, half_tokens + shard_tokens, dtype=torch.int64)
         self._shard_rank = None
         self.weight_gather = wg
+        self.staged_host_rows = None
+        self._host_embed_copy_stream = None
+        self.host_embed_split_h2d = False
+        self.host_embed_signal_layer = -1
         self.decollide_l0_h2d = False
         self.l0_decouple_qb = False
         self.table_requests = _FakeTableRequests(lookahead_inputs=lookahead_inputs)

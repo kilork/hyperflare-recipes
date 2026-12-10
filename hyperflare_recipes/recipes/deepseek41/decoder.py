@@ -39,6 +39,11 @@ from hyperflare_recipes.components.collectives import (
 )
 from hyperflare_recipes.components.embedding import PreparedEmbedding
 from hyperflare_recipes.components.expert_overlap import ConcurrentSharedExpert
+from hyperflare_recipes.components.host_embedding import (
+    HostRowGather,
+    PreparedHostEmbedStage,
+    _dispatch_host_embed_h2d_copy,
+)
 from hyperflare_recipes.components.linear import UnquantizedProjection
 from hyperflare_recipes.components.mhc import (
     MHCScratch,
@@ -422,8 +427,18 @@ def _fake_engram_lookup_a2a_chunk_on_stream(
 
 
 # ---------------------------------------------------------------------------
-# Dedicated Engram side streams
+# Split CPU-staged host embedding H2D copy stream & ordering helpers
 # ---------------------------------------------------------------------------
+
+
+def _staged_host_embed_supports_split(staged_host_rows) -> bool:
+    return bool(
+        staged_host_rows is not None
+        and callable(getattr(staged_host_rows, "copy_half_a", None))
+        and callable(getattr(staged_host_rows, "copy_half_b", None))
+        and callable(getattr(staged_host_rows, "expand_half", None))
+        and callable(getattr(staged_host_rows, "signal_consumed", None))
+    )
 
 
 class _EngramLookup1Stream:
@@ -472,6 +487,103 @@ class _EngramA2A1Stream:
         else:
             self.stream_handle = 0
             self.active = False
+
+
+class _HostEmbedCopyStream:
+    """AOT-rebindable handle wrapper for the dedicated host_embed H2D copy side stream."""
+
+    def __init__(self, device) -> None:
+        dev = torch.device(device)
+        if dev.type == "cuda":
+            from hyperflare_recipes.components import side_streams
+
+            stream = side_streams.side_stream(dev, "ds41-host-embed")
+            self.stream_handle = int(stream.cuda_stream)
+        else:
+            self.stream_handle = 0
+
+
+@torch.library.custom_op("flare::start_host_embed_half_copy", mutates_args=("dst",))
+def _start_host_embed_half_copy(
+    stage_slice: torch.Tensor,
+    dst: torch.Tensor,
+    anchor: torch.Tensor,
+    event_handle: int,
+    stream_handle: int,
+    wait_ready: bool,
+    host_vmm: bool = False,
+) -> None:
+    """Launch Half-A (with ready wait) or Half-B (no wait) H2D DMA copy on the dedicated copy stream."""
+    del anchor
+    if dst.device.type != "cuda":
+        dst.copy_(stage_slice)
+        return
+    from cuda.bindings import driver
+
+    main = torch.cuda.current_stream(dst.device)
+    if stream_handle != 0:
+        copy_stream = torch.cuda.ExternalStream(stream_handle, device=dst.device)
+        copy_stream.wait_stream(main)
+        target_stream = copy_stream
+    else:
+        target_stream = main
+    _dispatch_host_embed_h2d_copy(
+        driver,
+        target_stream.cuda_stream,
+        stage_slice.data_ptr(),
+        dst.data_ptr(),
+        dst.numel() * dst.element_size(),
+        event_handle,
+        wait_ready=wait_ready,
+        is_capturing=torch.cuda.is_current_stream_capturing(),
+        host_vmm=host_vmm,
+        copy_error_label="host embedding H2D copy",
+    )
+
+
+@_start_host_embed_half_copy.register_fake
+def _fake_start_host_embed_half_copy(
+    stage_slice, dst, anchor, event_handle, stream_handle, wait_ready, host_vmm=False
+):
+    pass
+
+
+@torch.library.custom_op("flare::join_host_embed_half_copy", mutates_args=("dst",))
+def _join_host_embed_half_copy(
+    dst: torch.Tensor,
+    dependency: torch.Tensor,
+    stream_handle: int,
+) -> None:
+    """Join the dedicated host_embed H2D copy stream onto the current stream after ``dependency``."""
+    del dependency
+    if dst.device.type == "cuda" and stream_handle != 0:
+        torch.cuda.current_stream(dst.device).wait_stream(
+            torch.cuda.ExternalStream(stream_handle, device=dst.device)
+        )
+
+
+@_join_host_embed_half_copy.register_fake
+def _fake_join_host_embed_half_copy(dst, dependency, stream_handle):
+    pass
+
+
+@torch.library.custom_op("flare::order_after", mutates_args=("target",))
+def _order_after(target: torch.Tensor, dependency: torch.Tensor) -> None:
+    """Zero-cost graph ordering barrier pinning subsequent mutations of ``target`` after ``dependency``."""
+    pass
+
+
+@_order_after.register_fake
+def _fake_order_after(target, dependency):
+    pass
+
+
+def _emit_host_embed_signal(staged_host_rows, dependency: torch.Tensor | None) -> None:
+    """Emit ``staged_host_rows.signal_consumed()`` strictly ordered after ``dependency`` in Inductor."""
+    consumed = getattr(staged_host_rows, "consumed", None)
+    if dependency is not None and isinstance(consumed, torch.Tensor):
+        _order_after(consumed, dependency)
+    staged_host_rows.signal_consumed()
 
 
 class _ShardRankSlot:
@@ -10433,12 +10545,32 @@ def configure_engram_side(
             previous.engram_side_consumer = index
 
 
+def prepare_staged_host_rows(
+    host_embed_staging,
+    *,
+    mode: str,
+    row_shard_dma: bool,
+    shard_tokens: int,
+    token_capacity: int,
+    rows: int = 1,
+):
+    """Construct a graph-scoped ``PreparedHostEmbedStage`` for solo prefill graphs when staging is active."""
+    if host_embed_staging is None or PreparedHostEmbedStage is None or mode != "prefill" or rows > 1:
+        return None
+    staged_rows = 2 * int(shard_tokens) if row_shard_dma else int(token_capacity)
+    if not 0 < staged_rows <= int(host_embed_staging.stage.shape[0]):
+        return None
+    return PreparedHostEmbedStage(host_embed_staging, rows=staged_rows)
+
+
 # ---------------------------------------------------------------------------
 # PreparedDecoder
 # ---------------------------------------------------------------------------
 
 
 class PreparedDecoder:
+    host_rows = None
+    staged_host_rows = None
     glue_pass2 = concatenated_feedback = False
     mma_pad_layouts = ()
     _mma_pads = None
@@ -10474,6 +10606,7 @@ class PreparedDecoder:
         lookahead_inputs=None,
         compact_logits=False,
         engram_gather_runtime=None,
+        host_embed_staging=None,
         push_v2_peer_ptrs=None,
         policy: DeepSeek41TP3Policy | None = None,
     ):
@@ -10535,6 +10668,8 @@ class PreparedDecoder:
         self.decollide_l0_qb_h2d = bool(prefill_pol.decollide_l0_qb_h2d)
         self.l0_decouple_qb = bool(prefill_pol.l0_decouple_qb)
         self.hoist_decode_l1_engram = bool(decode_pol.hoist_decode_l1_engram)
+        self.host_embed_split_h2d = bool(mem_pol.host_embed_split_h2d)
+        self.host_embed_signal_layer = int(mem_pol.host_embed_signal_layer)
         decoder_start = weights.config.decoder_start
         if self.encoder_only:
             if mode != "prefill" or decoder_start is None or scoring is not None:
@@ -10627,6 +10762,24 @@ class PreparedDecoder:
             and torch.cuda.get_device_capability(metadata.positions.device) == (12, 0)
         )
         self.safe_tokens = torch.zeros_like(metadata.token_ids) if self.vision is not None else metadata.token_ids
+        self.host_rows = (
+            HostRowGather(weights.embedding, rows=metadata.token_ids.numel(), max_ctas=mem_pol.host_embed_max_ctas)
+            if mem_pol.embed_rows and mode in ("decode", "verify")
+            else None
+        )
+        self._host_rows_task = None
+        if self.host_rows is not None and metadata.token_ids.is_cuda and decode_pol.overlap_host_embed:
+            from hyperflare_recipes.components import side_streams
+
+            host_rows = self.host_rows
+
+            def _run_host_rows(inputs, outputs):
+                ids_in, live_in = inputs
+                (out_buf,) = outputs
+                host_rows.run_into(ids_in, live_in, out_buf)
+
+            self._host_rows_task = side_streams.register(_run_host_rows, "ds41-host-embed", metadata.token_ids.device)
+        self.shard_host_rows = False
         self.embedding = None
         self.rotary = Rotary(weights.config, scratch.embedding.device)
         self.window_commit = None
@@ -10875,14 +11028,51 @@ class PreparedDecoder:
             self.shard_tokens = 0
             wv_chk_in = wv_chk_out = None
 
-        self.embedding = PreparedEmbedding(
-            weights.embedding,
-            self.safe_tokens,
-            scratch.embedding,
-            num_rows=metadata.live_counts[:1],
-            session=session,
-            name=name + ".embedding",
-        ).functional(session=session, dynamic_inputs=True)
+        self.staged_host_rows = prepare_staged_host_rows(
+            host_embed_staging,
+            mode=mode,
+            row_shard_dma=self.row_shard_dma,
+            shard_tokens=self.shard_tokens,
+            token_capacity=metadata.token_ids.numel(),
+            rows=metadata.starts.numel(),
+        )
+        self._host_embed_copy_stream = (
+            _HostEmbedCopyStream(scratch.embedding.device)
+            if (self.staged_host_rows is not None and self.row_shard_dma and self.host_embed_split_h2d)
+            else None
+        )
+        if (
+            self.staged_host_rows is None
+            and self.host_rows is None
+            and self.row_shard_dma
+            and mem_pol.embed_rows
+            and mem_pol.shard_host_embed
+            and weights.embedding.dtype in (torch.bfloat16, torch.float32)
+        ):
+            self.host_rows = HostRowGather(
+                weights.embedding, rows=metadata.token_ids.numel(), max_ctas=mem_pol.host_embed_max_ctas
+            )
+            self.shard_host_rows = True
+        if (
+            self.staged_host_rows is None
+            and self.host_rows is None
+            and mode == "prefill"
+            and metadata.starts.numel() > 1
+            and mem_pol.embed_rows
+            and weights.embedding.dtype in (torch.bfloat16, torch.float32)
+        ):
+            self.host_rows = HostRowGather(
+                weights.embedding, rows=metadata.token_ids.numel(), max_ctas=mem_pol.host_embed_max_ctas
+            )
+        if self.staged_host_rows is None and self.host_rows is None:
+            self.embedding = PreparedEmbedding(
+                weights.embedding,
+                self.safe_tokens,
+                scratch.embedding,
+                num_rows=metadata.live_counts[:1],
+                session=session,
+                name=name + ".embedding",
+            ).functional(session=session, dynamic_inputs=True)
 
         rep_has_full = (
             rep_attn is not None
@@ -11831,22 +12021,67 @@ class PreparedDecoder:
 
     def _embed_incoming(self, metadata, *, offload_runtime=None, draft_ctx=None, draft_surv=None, skip_embed_prefetch=False):
         dev = metadata.token_ids.device
-        tokens = (
-            metadata.token_ids.clamp(0, self.weights.embedding.shape[0] - 1)
-            if self.vision is not None
-            else metadata.token_ids
-        )
-        embedding = self.embedding(token_ids=tokens, num_rows=metadata.live_counts[:1])
-        if self.vision is not None:
-            self.vision.inject(metadata, embedding)
+        staged_host_rows = getattr(self, "staged_host_rows", None)
         if getattr(self, "row_shard_dma", False):
             s_tok = self.shard_tokens
-            res_a = torch.index_select(embedding, 0, self.shard_rows_a)[:, None, :].expand(-1, 4, -1).contiguous()
-            res_b = torch.index_select(embedding, 0, self.shard_rows_b)[:, None, :].expand(-1, 4, -1).contiguous()
+            if staged_host_rows is not None:
+                res_a, res_b = staged_host_rows.gather_sharded(
+                    s_tok,
+                    streams=4,
+                    live_counts=metadata.live_counts[:1],
+                    offset_a=self.shard_offset_a,
+                    offset_b=self.shard_offset_b,
+                    device=dev,
+                )
+                if self.vision is not None:
+                    self.vision.inject_rows(metadata, res_a, self.shard_rows_a)
+                    self.vision.inject_rows(metadata, res_b, self.shard_rows_b)
+            elif getattr(self, "shard_host_rows", False) and self.host_rows is not None:
+                tokens = (
+                    metadata.token_ids.clamp(0, self.weights.embedding.shape[0] - 1)
+                    if self.vision is not None
+                    else metadata.token_ids
+                )
+                res_a, res_b = self.host_rows.gather_sharded(
+                    tokens, metadata.live_counts[:1], self.shard_offset_a, self.shard_offset_b, s_tok, streams=4
+                )
+                if self.vision is not None:
+                    self.vision.inject_rows(metadata, res_a, self.shard_rows_a)
+                    self.vision.inject_rows(metadata, res_b, self.shard_rows_b)
+            else:
+                tokens = (
+                    metadata.token_ids.clamp(0, self.weights.embedding.shape[0] - 1)
+                    if self.vision is not None
+                    else metadata.token_ids
+                )
+                embedding = (
+                    self.embedding(token_ids=tokens, num_rows=metadata.live_counts[:1])
+                    if self.host_rows is None
+                    else self.host_rows(tokens, metadata.live_counts[:1])
+                )
+                if self.vision is not None:
+                    self.vision.inject(metadata, embedding)
+                res_a = torch.index_select(embedding, 0, self.shard_rows_a)[:, None, :].expand(-1, 4, -1).contiguous()
+                res_b = torch.index_select(embedding, 0, self.shard_rows_b)[:, None, :].expand(-1, 4, -1).contiguous()
             incoming = (res_a, res_b)
             pre_mix_a = initial_mix(s_tok, dev, functional=self.glue_pass2)
             pre_mix_b = initial_mix(s_tok, dev, functional=self.glue_pass2)
             return incoming, (pre_mix_a, pre_mix_b), None
+        if staged_host_rows is not None:
+            embedding = staged_host_rows.copy_stage(live_counts=metadata.live_counts[:1], device=dev)
+        else:
+            tokens = (
+                metadata.token_ids.clamp(0, self.weights.embedding.shape[0] - 1)
+                if self.vision is not None
+                else metadata.token_ids
+            )
+            embedding = (
+                self.embedding(token_ids=tokens, num_rows=metadata.live_counts[:1])
+                if self.host_rows is None
+                else self.host_rows(tokens, metadata.live_counts[:1])
+            )
+        if self.vision is not None:
+            self.vision.inject(metadata, embedding)
         if offload_runtime is not None and self.mode in ("decode", "verify"):
             offload_runtime.prepare_step_context(
                 embedding,
@@ -11879,6 +12114,38 @@ class PreparedDecoder:
         dev = metadata.token_ids.device
         offload_runtime = getattr(self, "_offload_runtime", None)
         has_draft_ctx = draft_ctx is not None
+        staged_host_rows = getattr(self, "staged_host_rows", None)
+        use_split_host_embed = bool(
+            getattr(self, "row_shard_dma", False)
+            and staged_host_rows is not None
+            and self.host_embed_split_h2d
+            and _staged_host_embed_supports_split(staged_host_rows)
+        )
+        copy_stream_obj = getattr(self, "_host_embed_copy_stream", None)
+        use_async_copy_stream = bool(
+            use_split_host_embed
+            and dev.type == "cuda"
+            and copy_stream_obj is not None
+            and isinstance(getattr(staged_host_rows, "stage", None), torch.Tensor)
+            and hasattr(staged_host_rows, "handle")
+        )
+        copy_stream_h = copy_stream_obj.stream_handle if use_async_copy_stream else 0
+        raw_a = None
+        if use_split_host_embed:
+            s_tok = self.shard_tokens
+            if use_async_copy_stream:
+                raw_a = torch.empty((s_tok, staged_host_rows.stage.shape[1]), dtype=staged_host_rows.stage.dtype, device=dev)
+                _start_host_embed_half_copy(
+                    staged_host_rows.stage[:s_tok],
+                    raw_a,
+                    metadata.token_ids,
+                    staged_host_rows.handle,
+                    copy_stream_h,
+                    True,
+                    bool(staged_host_rows.host_vmm),
+                )
+            else:
+                raw_a = staged_host_rows.copy_half_a(s_tok, device=dev)
         defer_l15_publish = bool(getattr(self, "defer_l15_engram_publish", False))
         if prepublished_raw_history is not None:
             raw_history = prepublished_raw_history
@@ -11894,6 +12161,35 @@ class PreparedDecoder:
             )
         else:
             release_anchor = None
+        host_rows_task = (
+            getattr(self, "_host_rows_task", None)
+            if (
+                not use_split_host_embed
+                and not getattr(self, "row_shard_dma", False)
+                and not getattr(self, "row_shard_roce", False)
+                and staged_host_rows is None
+                and offload_runtime is None
+            )
+            else None
+        )
+        host_embed_pending = None
+        if host_rows_task is not None:
+            embed_tokens = (
+                metadata.token_ids.clamp(0, self.weights.embedding.shape[0] - 1)
+                if self.vision is not None
+                else metadata.token_ids
+            )
+            embed_live = metadata.live_counts[:1]
+            host_embed_out = torch.empty(
+                (self.host_rows.rows, self.weights.embedding.shape[1]), dtype=self.weights.embedding.dtype, device=dev
+            )
+            launch_anchor = (
+                release_anchor
+                if isinstance(release_anchor, torch.Tensor)
+                else (raw_history if isinstance(raw_history, torch.Tensor) else embed_tokens)
+            )
+            host_rows_task.launch(launch_anchor, [embed_tokens, embed_live], [host_embed_out])
+            host_embed_pending = (embed_tokens, embed_live, host_embed_out)
         hoisted_l0_engram = None
         if getattr(self, "hoist_decode_l1_engram", False) and self.mode in ("decode", "verify") and len(self.layers) > 0:
             layer0 = self.layers[0]
@@ -11909,7 +12205,11 @@ class PreparedDecoder:
                     if isinstance(release_anchor, torch.Tensor)
                     else (raw_history if isinstance(raw_history, torch.Tensor) else metadata.token_ids)
                 )
-                l0_tokens = int(metadata.token_ids.shape[0])
+                l0_tokens = (
+                    int(self.host_rows.rows)
+                    if getattr(self, "host_rows", None) is not None and hasattr(self.host_rows, "rows")
+                    else int(metadata.token_ids.shape[0])
+                )
                 if getattr(layer0, "engram_side", None) is not None:
                     hoisted_l0_engram = layer0.engram_side.start_side(engram_anchor, metadata, tokens=l0_tokens)
                 elif getattr(layer0, "engram_side_post_megakernel", None) is not None:
@@ -11922,27 +12222,58 @@ class PreparedDecoder:
         weight_channel_token = None
         cur_pending_w = None
         cur_attn_weights = None
+        defer_l0_qb_to_h2d_done = bool(
+            use_split_host_embed
+            and use_async_copy_stream
+            and weight_gather is not None
+            and self.decollide_l0_h2d
+            and (not self.l0_decouple_qb or getattr(self, "decollide_l0_qb_h2d", False))
+            and len(self.layers) > 0
+            and getattr(self.layers[0], "row_shard_dma", False)
+        )
         if weight_gather is not None:
             weight_channel_token = torch.empty(1, dtype=torch.int32, device=dev)
-            start_l0 = getattr(weight_gather, "start_qb", weight_gather.start_all)
-            cur_pending_w = start_l0(0, [metadata.token_ids], channel_token=weight_channel_token)
+            if not defer_l0_qb_to_h2d_done:
+                start_l0 = getattr(weight_gather, "start_qb", weight_gather.start_all)
+                cur_pending_w = start_l0(0, [metadata.token_ids], channel_token=weight_channel_token)
         has_image_mask = any(layer.has_image_mask for layer in self.layers)
-        incoming, pre_mix, embedding_ref = self._embed_incoming(
-            metadata,
-            offload_runtime=offload_runtime,
-            draft_ctx=draft_ctx,
-            draft_surv=draft_surv,
-            skip_embed_prefetch=skip_embed_prefetch,
-        )
+        embedding_ref = None
+        if not use_split_host_embed and host_embed_pending is None:
+            incoming, pre_mix, embedding_ref = self._embed_incoming(
+                metadata,
+                offload_runtime=offload_runtime,
+                draft_ctx=draft_ctx,
+                draft_surv=draft_surv,
+                skip_embed_prefetch=skip_embed_prefetch,
+            )
         emit_fused_aux = bool(
             dev.type == "cuda"
             and self.mode in ("decode", "verify")
             and isinstance(self.window_metadata, AttentionIndices)
+            and not use_split_host_embed
         )
         if emit_fused_aux:
-            indices = self.window_metadata(metadata, emit_image_mask=has_image_mask, emit_pre_mix=False)
+            emit_pre_mix = bool(host_embed_pending is not None and host_embed_pending[2].shape[0] == metadata.positions.numel())
+            indices = self.window_metadata(metadata, emit_image_mask=has_image_mask, emit_pre_mix=emit_pre_mix)
         else:
             indices = self.window_metadata(metadata)
+        if host_embed_pending is not None:
+            embed_tokens, embed_live, host_embed_out = host_embed_pending
+            pre_mix = (
+                indices.pre_mix
+                if (isinstance(indices, AttentionGeometry) and indices.pre_mix is not None)
+                else initial_mix(host_embed_out.shape[0], dev, functional=self.glue_pass2)
+            )
+            join_dep = (
+                indices.window_lengths
+                if isinstance(indices, AttentionGeometry)
+                else (raw_history if isinstance(raw_history, torch.Tensor) else pre_mix)
+            )
+            host_rows_task.join(join_dep, [embed_tokens, embed_live], [host_embed_out])
+            if self.vision is not None:
+                self.vision.inject(metadata, host_embed_out)
+            residual = host_embed_out[:, None, :].expand(-1, 4, -1).contiguous()
+            incoming = (residual,)
         shard_inputs = None
         if getattr(self, "row_shard_attention", False) and isinstance(indices, AttentionGeometry):
             ra, rb = self.shard_rows_a, self.shard_rows_b
@@ -12024,6 +12355,86 @@ class PreparedDecoder:
                 requests=sh_req,
             )
         deferred_src_b = None
+        deferred_signal_layer = -1
+        host_embed_signaled = False
+        if use_split_host_embed:
+            s_tok = self.shard_tokens
+            if self.host_embed_signal_layer >= 0 and len(self.layers) > 0:
+                deferred_signal_layer = min(self.host_embed_signal_layer, len(self.layers) - 1)
+            setup_dep = (
+                indices.window_lengths
+                if isinstance(indices, AttentionGeometry)
+                else (raw_history if isinstance(raw_history, torch.Tensor) else metadata.token_ids)
+            )
+            if use_async_copy_stream:
+                _join_host_embed_half_copy(raw_a, setup_dep, copy_stream_h)
+            if defer_l0_qb_to_h2d_done:
+                start_l0 = getattr(weight_gather, "start_qb", weight_gather.start_all)
+                cur_pending_w = start_l0(0, [raw_a], channel_token=weight_channel_token)
+            res_a = staged_host_rows.expand_half(
+                raw_a, streams=4, live_counts=metadata.live_counts[:1], offset=self.shard_offset_a
+            )
+            if self.vision is not None:
+                self.vision.inject_rows(metadata, res_a, self.shard_rows_a)
+            raw_a = None
+            if use_async_copy_stream:
+                decollide_l0 = bool(
+                    (self.decollide_l0_h2d or self.l0_decouple_qb)
+                    and weight_gather is not None
+                    and len(self.layers) > 0
+                    and getattr(self.layers[0], "row_shard_dma", False)
+                )
+                raw_b_holder: list[torch.Tensor | None] = [None]
+
+                def _start_src_b(anchor_tensor):
+                    if raw_b_holder[0] is not None:
+                        return
+                    raw_b = torch.empty((s_tok, staged_host_rows.stage.shape[1]), dtype=staged_host_rows.stage.dtype, device=dev)
+                    raw_b_holder[0] = raw_b
+                    _start_host_embed_half_copy(
+                        staged_host_rows.stage[s_tok : 2 * s_tok],
+                        raw_b,
+                        anchor_tensor,
+                        staged_host_rows.handle,
+                        copy_stream_h,
+                        False,
+                        bool(staged_host_rows.host_vmm),
+                    )
+
+                if not decollide_l0:
+                    _start_src_b(res_a)
+            else:
+                decollide_l0 = False
+                _start_src_b = None
+                raw_b_holder = [staged_host_rows.copy_half_b(s_tok, device=dev)]
+
+            def _materialize_src_b(dep_tensor):
+                nonlocal host_embed_signaled
+                if use_async_copy_stream and raw_b_holder[0] is None and _start_src_b is not None:
+                    _start_src_b(dep_tensor)
+                raw_b = raw_b_holder[0]
+                raw_b_holder[0] = None
+                if use_async_copy_stream:
+                    _join_host_embed_half_copy(raw_b, dep_tensor, copy_stream_h)
+                res_b = staged_host_rows.expand_half(
+                    raw_b, streams=4, live_counts=metadata.live_counts[:1], offset=self.shard_offset_b
+                )
+                if self.vision is not None:
+                    self.vision.inject_rows(metadata, res_b, self.shard_rows_b)
+                raw_b = None
+                if deferred_signal_layer < 0 and not host_embed_signaled:
+                    _emit_host_embed_signal(staged_host_rows, res_b)
+                    host_embed_signaled = True
+                return res_b
+
+            pre_mix_a = initial_mix(s_tok, dev, functional=self.glue_pass2)
+            pre_mix_b = initial_mix(s_tok, dev, functional=self.glue_pass2)
+            pre_mix = (pre_mix_a, pre_mix_b)
+            if len(self.layers) > 0 and getattr(self.layers[0], "row_shard_dma", False):
+                incoming = (res_a, None)
+                deferred_src_b = (_start_src_b, _materialize_src_b) if decollide_l0 else _materialize_src_b
+            else:
+                incoming = (res_a, _materialize_src_b(res_a))
 
         if getattr(self, "row_shard_attention", False):
             selection = ((None, None), None, None)
@@ -12240,6 +12651,10 @@ class PreparedDecoder:
                     feedbacks[column] = feedback
                 else:
                     auxiliary[:, column * 5120 : (column + 1) * 5120].copy_(feedback)
+            if use_split_host_embed and index == deferred_signal_layer and not host_embed_signaled:
+                sig_dep = next((t for t in incoming if isinstance(t, torch.Tensor)), None)
+                _emit_host_embed_signal(staged_host_rows, sig_dep)
+                host_embed_signaled = True
             if defer_l15_publish and index == 0:
                 l15_anchor = next((t for t in incoming if isinstance(t, torch.Tensor)), None)
                 self.table_requests.publish_remaining_layers(metadata, raw_history, anchor=l15_anchor)
@@ -12265,6 +12680,10 @@ class PreparedDecoder:
             if packed_blk0_handoff:
                 packed_engram_blk0_by_consumer[packed_blk0_consumer] = packed_blk0_handoff[0]
             records.append(record)
+        if use_split_host_embed and not host_embed_signaled:
+            sig_dep = next((t for t in incoming if isinstance(t, torch.Tensor)), None)
+            _emit_host_embed_signal(staged_host_rows, sig_dep)
+            host_embed_signaled = True
         if self.encoder_only:
             self.encoder_boundary(incoming, pre_mix, metadata, indices)
             self.table_requests.commit(source_metadata.lengths, raw_history, source_metadata)

@@ -76,6 +76,7 @@ from ignition.preparation.tensor_metadata import record_numeric_tensor
 from ignition.preparation.tuning import RecordedPreparationSession, with_autotune_effort
 from ignition.progress import phase
 
+from hyperflare_recipes.components.host_embedding import HostEmbedStaging, should_stage_host_embed
 from hyperflare_recipes.components.packed_prefill import (
     NON_AR_PACKED_PREFILL_MAX_TOKENS,
     has_terminal_prefill_op,
@@ -223,6 +224,54 @@ def _pack_dataclass_persistent(obj, *, host_allocator=None, host_fields=()):
     return (replace(obj, **updates) if updates else obj), tuple(host_regions)
 
 
+def host_embed_max_stage_rows(config, world_size: int) -> int:
+    """Return per-rank mapped-host staging rows for CPU-DMA host-embedded prefill graphs."""
+    caps = tuple(getattr(config, "prefill_capacities", ()))
+    packed_max = int(getattr(config, "packed_prefill_max_tokens", 0) or 0)
+    if not caps and packed_max <= 0:
+        return 0
+    row_shard = bool(getattr(config, "row_shard_prefill", False))
+    prompt_logprobs = bool(getattr(config, "prompt_logprobs", False))
+    if not caps:
+        return packed_max
+    if row_shard and world_size > 1:
+        unit = 2 * world_size * 128
+        policy = getattr(config, "policy", None)
+        weights = None if policy is None else policy.prefill.row_shard_weights
+
+        def _stage_rows(c: int) -> int:
+            if c >= 768 and c % unit == 0 and not prompt_logprobs:
+                splits, _ = compute_row_shard_splits(c // 2, world_size, weights)
+                return 2 * max(splits)
+            return c
+
+        return max(max(_stage_rows(c) for c in caps), packed_max)
+    return max(max(caps), packed_max)
+
+
+def allocate_host_embed_staging(
+    embedding: torch.Tensor,
+    config,
+    *,
+    sequence: torch.Tensor,
+    host_allocator,
+    world_size: int,
+    policy: DeepSeek41TP3Policy | None,
+    ready=None,
+):
+    """Allocate per-rank mapped-host staging resources when ``embed_host`` and ``host_embed_cpu_dma`` are active."""
+    if not should_stage_host_embed(policy):
+        return None
+    max_stage_rows = host_embed_max_stage_rows(config, world_size)
+    if max_stage_rows <= 0:
+        return None
+    return HostEmbedStaging.allocate(
+        embedding,
+        max_stage_rows=max_stage_rows,
+        sequence=sequence,
+        host_allocator=host_allocator,
+        ready=ready,
+    )
 def packed_shapes(max_active, width, token_capacity, graph_budget, policy: DeepSeek41TP3Policy | None):
     from ignition.components.capacity import packed_speculative_shapes
 
@@ -402,7 +451,7 @@ def _prepare_draft(*args, draft_vocabulary_runtime, vocabulary_runtime=None,
 def _forward_factories(mla_compute_mode, *, vision,
                        draft_vocabulary_runtime=None, kv_runtime=None, engram_gather_runtime=None,
                        examples=None, row_shard_prefill=False, row_shard_attention=False, dfly2=False,
-                       policy: DeepSeek41TP3Policy | None = None,
+                       policy: DeepSeek41TP3Policy | None = None, host_embed_staging=None,
                        push_v2_peer_ptrs=None):
     """Bind attention arithmetic, the proposal head's BF16 gather channel, and typed TP3/TP4 policy."""
     draft_factory = (
@@ -416,7 +465,7 @@ def _forward_factories(mla_compute_mode, *, vision,
                     kv_runtime=kv_runtime, engram_gather_runtime=engram_gather_runtime,
                     examples=examples, row_shard_prefill=row_shard_prefill,
                     row_shard_attention=row_shard_attention, policy=policy,
-                    push_v2_peer_ptrs=push_v2_peer_ptrs),
+                    host_embed_staging=host_embed_staging, push_v2_peer_ptrs=push_v2_peer_ptrs),
             draft_factory)
 
 
@@ -437,6 +486,10 @@ class PreparationConfig(BasePreparationConfig):
     trellismx_sidecar_sha256: str | None = None
     trellismx_source: object | None = None
     policy: DeepSeek41TP3Policy | None = None
+
+    @property
+    def host_embed_tokens(self) -> bool:
+        return bool(self.parameters.host_embed_tokens or (self.policy is not None and self.policy.memory.embed_host))
 
     @property
     def native_dense_activations(self) -> bool:
@@ -662,6 +715,7 @@ class PreparationConfig(BasePreparationConfig):
                 row_shard_attention=self.row_shard_attention,
                 packed_prefill=self.packed_prefill,
                 vocabulary_parallel_sampling=self.vocabulary_parallel_sampling,
+                host_embed_tokens=self.parameters.host_embed_tokens,
                 stream_overlap=self.stream_overlap,
                 dspark=self.dspark,
                 mtp_only=self.mtp_only,
@@ -2156,6 +2210,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
                                     steering_sidecar=config.steering_sidecar,
                                     lcm_shards=lcm_shards,
                                     trellismx_source=tmx_source,
+                                    host_embed_tokens=config.host_embed_tokens,
                                     host_allocator=None if core_storage is None else core_storage.host_allocate,
                                     policy=policy,
                                     peers=peers)
@@ -2199,6 +2254,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
     extra_host_regions: list = []
     small_peer_slab = None
     push_v2_inbox = None
+    host_embed_staging = None
     tight_tp3_resident = bool(
         policy is not None
         and policy.memory.tight_vram_export
@@ -2353,6 +2409,8 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
             tuning_payload["steering_sidecar_sha256"] = weights.steering.sha256.hex()
         tuning_identity = hashlib.sha256(json.dumps(tuning_payload, sort_keys=True).encode()).hexdigest()
         identity_payload = {**tuning_payload, **tiered.identity_fields()}
+        if getattr(weights, "embedding_host_region", None) is not None:
+            identity_payload["host_embed_tokens"] = True
         if getattr(weights, "vision_host_region", None) is not None:
             identity_payload["host_vision_weights"] = True
         identity = hashlib.sha256(json.dumps(identity_payload, sort_keys=True).encode()).hexdigest()
@@ -2464,6 +2522,19 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
                 token_base=129280, sentinel_names=("image_start", "image_start", "image_newline", "image_end"),
                 feature_type=1, image_slots=config.image_concurrency, arena=feature_arena)
             vision_storage = {}
+        host_embed_staging = allocate_host_embed_staging(
+            weights.embedding,
+            config,
+            sequence=sequence,
+            host_allocator=core_storage.host_allocate,
+            world_size=shard.world_size,
+            policy=policy,
+        )
+        if host_embed_staging is not None and progress is not None:
+            progress(
+                f"Host-embed CPU DDR5 staging: max_stage_rows={host_embed_staging.stage.shape[0]} "
+                f"({host_embed_staging.stage.nbytes >> 20} MiB/rank MappedHost, 0 B GPU VRAM)"
+            )
         decoder_factory, draft_factory = _forward_factories(config.mla_compute_mode,
             vision=vision_state,
             draft_vocabulary_runtime=draft_vocabulary_collective,
@@ -2474,12 +2545,15 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
             row_shard_attention=config.row_shard_attention,
             dfly2=config.is_dfly2,
             policy=policy,
+            host_embed_staging=host_embed_staging,
             push_v2_peer_ptrs=None if push_v2_inbox is None else push_v2_inbox.peer_ptrs)
         buffers = dict(inputs.buffers(), **tables.buffers(), **commands.buffers(), **{
             name: getattr(admission, name) for name in admission.__dataclass_fields__},
             state_pool=pool.backing, memory_capacity=pool.memory_capacity,
             sampling_grammar_mask=requests.grammar_mask, frame_index=frame,
             submission_sequence=sequence, **completion.buffers())
+        if host_embed_staging is not None:
+            buffers.update(host_embed_staging.buffers())
         tiered.register_buffers(buffers)
         lookahead_inputs = (
             LookaheadInputs.allocate(config.prefill_chunk_size, config.request_capacity, device)
@@ -2998,6 +3072,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
     memory = {"rank": rank, "world_size": shard.world_size, "device": config.devices[rank],
         "catalog_operand_bytes": catalog_bytes,
         "weights_bytes": weights.allocated_bytes, "mapped_host_bytes": mapped_host_bytes,
+        "host_embed_tokens": getattr(weights, "embedding_host_region", None) is not None,
         "host_vision_weights": getattr(weights, "vision_host_region", None) is not None,
         "expert_scale_compression": config.expert_scale_compression,
         "mla_compute_mode": config.mla_compute_mode,
@@ -3060,16 +3135,17 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
         **tiered_export,
         export_zero_ranges=(*(() if scoring is None else scoring.zero_ranges()),
                            *storage_ranges(disposable), *completion.zero_ranges(),
+                           *(() if host_embed_staging is None else host_embed_staging.zero_ranges()),
                            *dsa_merge_state_zero_ranges(device),
                            *(storage_ranges((h24_split_arrive,)) if h24_split_arrive is not None else ()),
                            *tiered.zero_ranges()),
-        export_events=tables.events(),
+        export_events={**tables.events(), **({} if host_embed_staging is None else host_embed_staging.events())},
         embedding_catalog=tables.resident_catalog(),
         core_data=tables if rank == 0 else None,
         resources=(scoring, weights, tables, pool, requests, inputs, admission, commands, forwards,
             compiled, stream, graph_pool, session, h24_split_arrive,
             collective, prefill_collective, vocabulary_collective, draft_vocabulary_collective, result_collective, sampling_collective, logprob_collective, kv_collective, context_collective, small_peer_slab, push_v2_inbox, coordinator, speculation, confidence,
-            vision_state, vision_inputs, vision_prefill, feature_pool, tuple(extra_host_regions), *repack_resources, *tiered.resources()),
+            vision_state, vision_inputs, vision_prefill, feature_pool, tuple(extra_host_regions), host_embed_staging, *repack_resources, *tiered.resources()),
         close_resources=tuple(dict.fromkeys(c for c in
             (scoring, sampling_collective, logprob_collective, result_collective, prefill_collective, kv_collective, context_collective, vocabulary_collective, draft_vocabulary_collective, collective, small_peer_slab, push_v2_inbox, getattr(weights, "embedding_host_region", None), getattr(weights, "vision_host_region", None), *tiered.close_resources()) if c is not None)))
     if confidence is not None:
