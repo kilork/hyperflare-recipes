@@ -284,13 +284,66 @@ class DeepSeek41Parameters(RecipeParameters):
             if any(gpu.capability == (10, 3) for gpu in context.gpus):
                 raise UsageError("--row-shard-prefill is not qualified on SM103; select SM120 or SM121 GPUs")
 
+    def _uses_canonical_resident_csf(self, context: ParameterContext) -> bool:
+        """True when resident canonical LCM shared-extent MXFP4 keeps per-TP CSF scales."""
+        lcm_shards = getattr(context, "lcm_shards", None)
+        return (
+            not self.tiered_moe_offload.enabled
+            and self.tiered_moe_offload.uses_shared_extents
+            and lcm_shards is not None
+            and int(lcm_shards) > 1
+            and self.expert_scale_compression.encoding == "csf"
+            and _trellismx_sidecar_bytes(getattr(context, "checkpoint", None)) is None
+        )
+
     def unified_export_entries(
         self, context: ParameterContext, *, kernel_cache, staging_dir=None,
     ):
         entries = super().unified_export_entries(
             context, kernel_cache=kernel_cache, staging_dir=staging_dir,
         )
-        if entries is None or not self.row_shard_prefill:
+        if entries is None:
+            lcm_shards = getattr(context, "lcm_shards", None)
+            world = getattr(context, "world_size", None)
+            gpus = tuple(getattr(context, "gpus", None) or ())
+            if not gpus and world is not None:
+                try:
+                    from ignition.cli.preparation import Host
+                    discovered = tuple(Host.discover().gpus or ())
+                except (ImportError, OSError, RuntimeError):
+                    discovered = ()
+                if discovered:
+                    gpus = (
+                        discovered[: int(world)]
+                        if int(world) > 0 and len(discovered) >= int(world)
+                        else discovered
+                    )
+            if (
+                not self.tiered_moe_offload.enabled
+                and lcm_shards is not None
+                and world is not None
+                and int(lcm_shards) > 1
+                and _trellismx_sidecar_bytes(getattr(context, "checkpoint", None)) is None
+                and self.tiered_moe_offload.supports_gpus(gpus)
+            ):
+                from ignition.parameters import UnifiedExportPlanEntry
+
+                extents_dir = self.tiered_moe_offload.resolve_extents_dir(
+                    context, kernel_cache=kernel_cache, staging_dir=staging_dir,
+                )
+                child_offload = replace(self.tiered_moe_offload, extents_dir=extents_dir)
+                child_params = replace(self, tiered_moe_offload=child_offload)
+                return (
+                    UnifiedExportPlanEntry(
+                        label=f"tp{int(world)}",
+                        parameters=child_params,
+                        strip_flags=("--offload-extents-dir",),
+                        extra_args=("--offload-extents-dir", extents_dir),
+                        optional_on_capacity_error=False,
+                    ),
+                )
+            return None
+        if not self.row_shard_prefill:
             return entries
         adjusted = []
         for entry in entries:
@@ -324,6 +377,7 @@ class DeepSeek41Parameters(RecipeParameters):
             not self.tiered_moe_offload.enabled
             and context.world_size == 4
             and self.tiered_moe_offload.uses_shared_extents
+            and not self._uses_canonical_resident_csf(context)
             and context.gpus
             and all(
                 gpu.capability == (12, 0) and not getattr(gpu, "integrated", False)
@@ -341,12 +395,13 @@ class DeepSeek41Parameters(RecipeParameters):
     def adjust_weights_bytes(self, weights_bytes: int, context: ParameterContext) -> int:
         if (
             self.tiered_moe_offload.uses_shared_extents
+            and not self._uses_canonical_resident_csf(context)
             and context.recipe is not None
             and context.checkpoint is not None
             and context.world_size is not None
         ):
-            # Shared-slab and offloaded backbone routed experts bypass CSF scale compression;
-            # start from native device bytes so CSF backbone scale savings are not subtracted.
+            # Single-slab shared and offloaded backbone routed experts bypass CSF scale
+            # compression; start from native device bytes so CSF backbone scale savings are not subtracted.
             base = context.recipe.base_weights_bytes(
                 context.checkpoint, context.world_size, self.speculation,
             )

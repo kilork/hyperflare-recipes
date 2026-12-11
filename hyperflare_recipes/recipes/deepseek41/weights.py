@@ -316,10 +316,16 @@ class DeepSeekWeightLoader(BlockFP8WeightLoader):
                     logical_loader=lambda: self.load_logical_experts(expert_prefixes, interval),
                 )
         else:
+            preserve_csf = bool(
+                not draft
+                and self.share_expert_slabs
+                and self.lcm_shards is not None
+                and self.lcm_shards > 1
+            )
             experts = self.load_experts(
                 [f"{ffn}.experts.{i}" for i in range(self.config.draft.experts if draft else text["n_routed_experts"])],
                 interval,
-                scale_compression=None if (not draft and self.share_expert_slabs) else ...,
+                scale_compression=None if (not draft and self.share_expert_slabs and not preserve_csf) else ...,
                 layer=layer,
                 draft=draft,
             )

@@ -612,6 +612,38 @@ class TieredMoeOffloadParameters(ParameterGroup):
     default_max_concurrency: int = 4
     default_draft_tokens: int = 5
     default_speculative_token_capacity: int = 8
+    SUPPORTED_GPU_CAPABILITIES: ClassVar[tuple[tuple[int, int], ...]] = ((12, 0), (12, 1))
+
+    @classmethod
+    def supports_gpus(cls, gpus) -> bool:
+        """True when at least one GPU is present and every GPU is SM120 or SM121."""
+        return bool(gpus) and all(gpu.capability in cls.SUPPORTED_GPU_CAPABILITIES for gpu in gpus)
+
+    def resolve_extents_dir(
+        self, context: ParameterContext, *, kernel_cache, staging_dir=None,
+    ) -> str:
+        """Resolve the shared 4 KiB-aligned routed-expert extents directory for export."""
+        import hashlib
+        from pathlib import Path
+
+        if self.extents_dir is not None:
+            return self.extents_dir
+        if staging_dir is not None:
+            return str(Path(staging_dir) / "tiered-moe-extents")
+        model_tag = context.recipe.name if context.recipe is not None else "model"
+        parts = [model_tag]
+        checkpoint = context.checkpoint
+        if checkpoint is not None:
+            key = hashlib.sha256(
+                f"{checkpoint.alias}\0{checkpoint.repository}\0{checkpoint.revision}".encode()
+            ).hexdigest()[:16]
+            parts.append(key)
+        lcm_shards = getattr(context, "lcm_shards", None)
+        if lcm_shards is not None:
+            parts.append(f"lcm{lcm_shards}")
+        elif context.world_size is not None:
+            parts.append(f"tp{context.world_size}")
+        return str(Path(kernel_cache) / "tiered-moe-extents" / "-".join(parts))
 
     @property
     def uses_shared_extents(self) -> bool:
@@ -677,7 +709,7 @@ class TieredMoeOffloadParameters(ParameterGroup):
                     "require --enable-offload"
                 )
             if self.extents_dir is not None and any(
-                gpu.capability not in ((12, 0), (12, 1)) for gpu in context.gpus
+                gpu.capability not in self.SUPPORTED_GPU_CAPABILITIES for gpu in context.gpus
             ):
                 raise UsageError("--offload-extents-dir requires SM120/SM121 packed FP4 experts")
             return
@@ -690,7 +722,7 @@ class TieredMoeOffloadParameters(ParameterGroup):
                 "--offload-predictor learned requires --offload-predictor-weights PATH "
                 "for models without a published predictor"
             )
-        if any(gpu.capability not in ((12, 0), (12, 1)) for gpu in context.gpus):
+        if any(gpu.capability not in self.SUPPORTED_GPU_CAPABILITIES for gpu in context.gpus):
             raise UsageError("--enable-offload requires SM120/SM121 packed FP4 experts")
         root = context.root
         if root is not None and root.mixed_prefill is not None and root.mixed_prefill.enabled:
@@ -702,29 +734,12 @@ class TieredMoeOffloadParameters(ParameterGroup):
         if not self.enabled or self.offload_only:
             return None
         from dataclasses import replace
-        import hashlib
-        from pathlib import Path
         from ignition.parameters import UnifiedExportVariant
 
         lcm_shards = getattr(context, "lcm_shards", None)
-        if self.extents_dir is not None:
-            extents_dir = self.extents_dir
-        elif staging_dir is not None:
-            extents_dir = str(Path(staging_dir) / "tiered-moe-extents")
-        else:
-            model_tag = context.recipe.name if context.recipe is not None else "model"
-            parts = [model_tag]
-            checkpoint = context.checkpoint
-            if checkpoint is not None:
-                key = hashlib.sha256(
-                    f"{checkpoint.alias}\0{checkpoint.repository}\0{checkpoint.revision}".encode()
-                ).hexdigest()[:16]
-                parts.append(key)
-            if lcm_shards is not None:
-                parts.append(f"lcm{lcm_shards}")
-            elif context.world_size is not None:
-                parts.append(f"tp{context.world_size}")
-            extents_dir = str(Path(kernel_cache) / "tiered-moe-extents" / "-".join(parts))
+        extents_dir = self.resolve_extents_dir(
+            context, kernel_cache=kernel_cache, staging_dir=staging_dir,
+        )
         optional_resident = lcm_shards is not None
         resident = replace(
             self,

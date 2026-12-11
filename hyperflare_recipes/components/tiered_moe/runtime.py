@@ -1555,6 +1555,32 @@ class TieredMoeAttachment:
                     raise ValueError(
                         f"expected {self.config.num_layers} resident MoE layers in weights, found {len(resident)}"
                     )
+                if (
+                    self.slab_packer.lcm_shards is not None
+                    and self.slab_packer.lcm_shards > 1
+                    and resident
+                ):
+                    from .packer import _has_mxfp4_csf_attrs, _trellismx_p8_runtime
+
+                    if _trellismx_p8_runtime(resident[0]) is None:
+                        first_impl = getattr(resident[0], "_impl", None)
+                        w13_layout = str(
+                            getattr(getattr(first_impl, "plan", None), "w13_layout", "w13")
+                        ).lower()
+                        if (
+                            first_impl is not None
+                            and (
+                                getattr(first_impl, "nvfp4_csf", None) is not None
+                                or _has_mxfp4_csf_attrs(first_impl)
+                            )
+                            and w13_layout != "w13"
+                        ):
+                            # Pre-encoded checkpoints using non-w13 layouts (for example w31 mxfp4_csf)
+                            # cannot share canonical w13 MXFP4 atoms; fall back cleanly to unshared
+                            # resident weights rather than failing after loading all layers.
+                            self.slab_packer.close()
+                            self.slab_packer = None
+                            return None
                 for layer_idx, experts in enumerate(resident):
                     self.slab_packer.attach_resident_layer(layer_idx, experts)
                 self.slab_packer.finalize()

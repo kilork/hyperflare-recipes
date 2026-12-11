@@ -507,3 +507,12 @@
     classic MTP (`--speculative-method mtp`), `--prompt-logprobs`, and
     SM120/SM103 GPUs. Close when post-#211 SM121 serving and each remaining
     supported target pass exported-core qualification.
+
+[ ] Qualify multi-TP resident canonical MXFP4 CSF weight sharing in
+    `deepseek41` (`--tp 4,6` and `--tp 3,6` on SM120; `--tp 3,4` on SM121, and
+    resident `--tp 3,4` on 96 GiB discrete SM120 once follow-up non-MoE host
+    offload lands) with full `ignition export` and live `flare run` parity and
+    startup repack latency checks. Canonical atom packing, CSF preservation,
+    and single-GPU SM120 `w4a8_resident_repack` bit-exactness are covered by
+    unit/CUDA tests; close when multi-GPU exported-core serving passes across
+    the target topologies.
