@@ -634,8 +634,8 @@ def test_state_pool_snapshot_restore_mtp_trailing_pages_and_distinct_tables_cpu(
 
 
 def test_sample_rows_never_undersizes_slots_and_mtp_indexer_table_uses_zero_stride_view_cpu() -> None:
-    """Verify sample_rows >= slots, right-sized MTP absorb capacities, and 0-stride MTP prefill indexer table."""
-    from hyperflare_recipes.recipes.mistral5.bootstrap import _absorb_capacities, _sample_rows
+    """Verify sample_rows >= slots, compact MTP absorb sizing, and 0-stride MTP prefill indexer table."""
+    from hyperflare_recipes.recipes.mistral5.bootstrap import _max_absorb_tokens, _sample_rows
     from hyperflare_recipes.recipes.mistral5.mtp import MTPMetadata
 
     # Force speculative_token_capacity < max_concurrency so max(b * w for w > 1) < slots.
@@ -647,7 +647,7 @@ def test_sample_rows_never_undersizes_slots_and_mtp_indexer_table_uses_zero_stri
     cfg = PreparationConfig(parameters=params)
     slots = cfg.request_capacity
     assert slots == 16
-    assert 8 in _absorb_capacities(cfg, slots)
+    assert _max_absorb_tokens(cfg, slots) == 8
     assert _sample_rows(cfg, slots) == slots
     assert _sample_rows(SimpleNamespace(mtp=True, speculative_shapes=((1, 4), (2, 2))), slots=8) == 8
 
@@ -938,198 +938,367 @@ def test_selected_attention_contract_semantic_version_cpu() -> None:
     assert selected_attention.CONTRACT.semantic_version == 2
 
 
-def test_mtp_rightsized_lane_capacities_and_buffer_slicing_cpu() -> None:
-    """Verify per-graph MTP decode/absorb capacity selection and offset-zero cache-write buffer slicing."""
-    from hyperflare_recipes.recipes.mistral5.bootstrap import (
-        _MTPCollectives,
-        _absorb_capacities,
-        _decode_batch_capacities,
-    )
-    from hyperflare_recipes.recipes.mistral5.mtp import _MTPCacheWriteBuffers, _accepts_out_keyword
+@pytest.mark.parametrize("world_size", [1, 2, 4])
+@pytest.mark.parametrize("include_mtp", [False, True])
+def test_sharded_vocab_sampling_collectives_and_sizing_cpu(
+    monkeypatch,
+    world_size: int,
+    include_mtp: bool,
+) -> None:
+    """TP > 1 with MTP enables sharded FP32 sampling, shrinks full-vocab gather to slots, and registers cleanup."""
+    from hyperflare_recipes.components.vocabulary_sampling import sampling_policy_uses_filters
+    from hyperflare_recipes.recipes.mistral5 import bootstrap as m5_bootstrap
 
-    # Default concurrency=8, prefill_chunk=4096: exact decode and absorb ladders cover every graph.
-    cfg_default = PreparationConfig(parameters=replace(RECIPE.parameters, max_concurrency=8, prefill_chunk=4096))
-    slots_default = cfg_default.request_capacity
-    assert _decode_batch_capacities(cfg_default, slots_default) == (1, 2, 4, 6, 8)
-    assert _absorb_capacities(cfg_default, slots_default) == (
-        1,
-        2,
-        4,
-        6,
-        8,
-        12,
-        16,
-        24,
-        32,
-        256,
-        512,
-        1024,
-        2048,
-        3072,
-        4096,
+    assert sampling_policy_uses_filters(RECIPE.sampling_defaults) is True
+
+    params = replace(
+        RECIPE.parameters,
+        max_concurrency=8,
+        speculation=RECIPE.parameters.speculation if include_mtp else None,
+    )
+    cfg = PreparationConfig(parameters=params, devices=tuple(range(world_size)))
+    slots = cfg.request_capacity
+    sample_rows = m5_bootstrap._sample_rows(cfg, slots)
+    use_vp = m5_bootstrap._uses_vocabulary_parallel_sampling(cfg, world_size)
+    assert use_vp is (include_mtp and world_size > 1)
+
+    if use_vp:
+        assert m5_bootstrap._vocabulary_gather_rows(cfg, slots, world_size=world_size) == slots
+    else:
+        assert m5_bootstrap._vocabulary_gather_rows(cfg, slots, world_size=world_size) == sample_rows
+
+    assert m5_bootstrap._sampling_summary_columns(world_size, 4) == 64 * world_size
+    assert m5_bootstrap._logprob_summary_columns(world_size) == 512 * world_size
+
+    calls: list[dict[str, object]] = []
+
+    class _FakeGather:
+        def __init__(self, tag: str) -> None:
+            self.tag = tag
+            self.closed = False
+
+        def close(self) -> None:
+            self.closed = True
+
+    monkeypatch.setattr(
+        m5_bootstrap,
+        "create_all_gather_runtime",
+        lambda _group, _device, **kw: calls.append(kw) or _FakeGather(f"ag{len(calls)}"),
     )
 
-    # Constrained speculative token capacity: decode omits batches without w > 1, absorb retains w == 1 batches.
-    cfg_capped = PreparationConfig(
-        parameters=replace(
-            RECIPE.parameters,
-            max_concurrency=16,
-            prefill_chunk=2048,
-            speculation=replace(RECIPE.parameters.speculation, token_capacity=8),
+    cleanup = m5_bootstrap._RankCleanup(torch.device("cpu"))
+    ipc = object()
+    group = None if world_size == 1 else object()
+    sampling_rt, logprob_rt = m5_bootstrap._speculative_sampling_collectives(
+        cfg,
+        slots=slots,
+        world_size=world_size,
+        group=group,
+        device=torch.device("cpu"),
+        coordinator=None if group is None else SimpleNamespace(spans_hosts=False),
+        collective=None,
+        ipc=ipc,
+        cleanup=cleanup,
+    )
+    if use_vp:
+        assert sampling_rt is not None and logprob_rt is not None
+        assert sampling_rt is not logprob_rt
+        assert calls == [
+            {"max_rows": sample_rows, "columns": 64 * world_size, "ipc": ipc},
+            {"max_rows": sample_rows, "columns": 512 * world_size, "ipc": ipc},
+        ]
+        assert cleanup.collectives == [sampling_rt, logprob_rt]
+        cleanup.close()
+        assert sampling_rt.closed and logprob_rt.closed
+    else:
+        assert sampling_rt is None and logprob_rt is None
+        assert calls == []
+
+    # Multi-host RoCE reuses the shared RoCE collective without allocating extra channels.
+    if use_vp:
+        roce_rt = _FakeGather("roce")
+        calls.clear()
+        s_roce, l_roce = m5_bootstrap._speculative_sampling_collectives(
+            cfg,
+            slots=slots,
+            world_size=world_size,
+            group=group,
+            device=torch.device("cpu"),
+            coordinator=SimpleNamespace(spans_hosts=True),
+            collective=roce_rt,
+            ipc=None,
         )
+        assert s_roce is roce_rt and l_roce is roce_rt
+        assert calls == []
+
+
+def test_mtp_collectives_skips_vocab_gather_and_decoder_scratch_local_logits_cpu(monkeypatch) -> None:
+    """Sharded speculative mode skips MTP vocab_ag declaration and aliases local_logits in DecoderScratch."""
+    from hyperflare_recipes.recipes.mistral5 import bootstrap as m5_bootstrap
+    from hyperflare_recipes.recipes.mistral5.decoder import DecoderScratch
+
+    ag_calls: list[str] = []
+
+    class _FakeAR:
+        def __init__(self, *_a, **_kw) -> None:
+            pass
+
+        def functional(self, **_kw):
+            return self
+
+    class _FakeAG:
+        def __init__(self, *_a, name: str, **_kw) -> None:
+            ag_calls.append(name)
+
+        def functional(self, **_kw):
+            return self
+
+    monkeypatch.setattr(m5_bootstrap, "PreparedAllReduce", _FakeAR)
+    monkeypatch.setattr(m5_bootstrap, "PreparedAllGather", _FakeAG)
+
+    comm_sharded = m5_bootstrap._MTPCollectives(
+        row_counts=(8, 32, 4096),
+        vocab_rows=8,
+        dim=3072,
+        latent_dim=768,
+        vocab_size=256,
+        local_vocab=128,
+        device=torch.device("cpu"),
+        runtime=SimpleNamespace(world_size=2),
+        vocabulary_runtime=SimpleNamespace(world_size=2),
+        coordinator=None,
+        session=SimpleNamespace(),
+        name="mistral5.mtp",
+        include_vocab_gather=False,
     )
-    slots_capped = cfg_capped.request_capacity
-    assert _decode_batch_capacities(cfg_capped, slots_capped) == (1, 2, 4)
-    assert _absorb_capacities(cfg_capped, slots_capped) == (
-        1,
-        2,
-        4,
-        6,
-        8,
-        16,
-        256,
-        512,
-        1024,
-        1536,
-        2048,
+    assert comm_sharded._vocab_ag is None
+    assert ag_calls == []
+
+    # Verify DecoderScratch(gather_logits=False) omits the full-vocabulary FP32 allocation.
+    cfg = _tiny_mistral5_config()
+    scratch_local = DecoderScratch.allocate(
+        4, cfg, "cpu", world_size=2, logit_rows=4, compute_logits=True, gather_logits=False
     )
+    assert scratch_local.local_logits is not None
+    assert scratch_local.logits is scratch_local.local_logits
+    assert scratch_local.logits.shape == (4, cfg.vocab_size // 2)
+    assert scratch_local.logits.dtype is torch.float32
 
-    # _accepts_out_keyword distinguishes disjoint out= callbacks from 1-arg callbacks without out=.
-    assert _accepts_out_keyword(None) is False
-    assert _accepts_out_keyword(lambda t: t) is False
-    assert _accepts_out_keyword(lambda t, *, out=None: out) is True
-    assert _accepts_out_keyword(_MTPCollectives.all_reduce) is True
-
-    # _MTPCacheWriteBuffers.rows preserves offset-zero alignment and aliasing/disjointness.
-    res = torch.zeros((32, 16), dtype=torch.bfloat16)
-    local_res = torch.zeros((32, 16), dtype=torch.bfloat16)
-    bufs_tp2 = _MTPCacheWriteBuffers(
-        token_ids=torch.zeros((32,), dtype=torch.int64),
-        input_hidden=torch.zeros((32, 16), dtype=torch.bfloat16),
-        embedded=torch.zeros((32, 16), dtype=torch.bfloat16),
-        fused_in=torch.zeros((32, 16), dtype=torch.bfloat16),
-        local_residual=local_res,
-        residual=res,
-        normed=torch.zeros((32, 16), dtype=torch.bfloat16),
-        qkv=torch.zeros((32, 24), dtype=torch.bfloat16),
-        kw_idx=torch.zeros((32, 12), dtype=torch.bfloat16),
-        slot_mapping=torch.full((32,), -1, dtype=torch.int64),
+    scratch_full = DecoderScratch.allocate(
+        4, cfg, "cpu", world_size=2, logit_rows=4, compute_logits=True, gather_logits=True
     )
-    sliced = bufs_tp2.rows(4)
-    assert sliced.token_ids.shape == (4,)
-    assert sliced.token_ids.data_ptr() == bufs_tp2.token_ids.data_ptr()
-    assert sliced.local_residual.data_ptr() == local_res.data_ptr()
-    assert sliced.residual.data_ptr() == res.data_ptr()
-    assert sliced.local_residual.data_ptr() != sliced.residual.data_ptr()
-    assert sliced.qkv.is_contiguous() and sliced.qkv.shape == (4, 24)
-
-    bufs_tp1 = replace(bufs_tp2, local_residual=res)
-    sliced_tp1 = bufs_tp1.rows(4)
-    assert sliced_tp1.local_residual is sliced_tp1.residual
-
-    for bad_count in (0, -1, 33, True):
-        with pytest.raises(ValueError):
-            bufs_tp2.rows(bad_count)  # type: ignore[arg-type]
+    assert scratch_full.logits is not scratch_full.local_logits
+    assert scratch_full.logits.shape == (4, cfg.vocab_size)
 
 
-def test_mtp_collectives_direct_output_and_lane_dispatch_cpu() -> None:
-    """Verify _MTPCollectives writes directly into caller outputs and PreparedMistral5MTP selects right-sized lanes."""
-    from hyperflare_recipes.recipes.mistral5.bootstrap import _MTPCollectives
-    from hyperflare_recipes.recipes.mistral5.mtp import PreparedMistral5MTP
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@pytest.mark.parametrize("width", [1, 4])
+def test_sharded_fp32_vocab_sampling_and_verification_parity_cuda(width: int) -> None:
+    """Deferred-norm PreparedVocabularySoftmax + BlockVerification + ParallelLogprobs match FP32 reference."""
+    from hyperflare_recipes.components.speculation import (
+        DRAFT_RNG_DOMAIN,
+        PreparedSpeculativeCommit,
+        SpeculativeRngState,
+    )
+    from hyperflare_recipes.components.vocabulary_logprobs import PreparedVocabularyParallelLogprobs
+    from hyperflare_recipes.components.vocabulary_sampling import (
+        NORM_STATS_WORDS,
+        PreparedVocabularyBlockVerification,
+        PreparedVocabularySoftmax,
+    )
+    from ignition.components.completion import CompletionOutputs, VECTOR_TOKENS_FIELD
+    from ignition.components.sampling import RUNNING, DeviceRequestState
 
-    ar_calls: list[tuple[int, int, int, int]] = []
-    ag_calls: list[tuple[int, int, int]] = []
+    device = torch.device("cuda", 0)
+    batch, vocab = 2, 1024
+    state = DeviceRequestState.allocate(device, vocab_size=vocab, capacity=batch)
+    state.status.fill_(RUNNING)
+    state.generation.fill_(5)
+    state.max_new_tokens.fill_(16)
+    state.consumed_tokens.fill_(4)
+    state.pending_token.copy_(torch.tensor([3, 7], dtype=torch.int64, device=device))
+    state.seed.copy_(torch.tensor([101, 202], dtype=torch.int64, device=device))
+    slots = torch.arange(batch, dtype=torch.int32, device=device)
+    epochs = torch.full((batch,), 5, dtype=torch.int64, device=device)
+    live = torch.tensor([batch], dtype=torch.int32, device=device)
+    limits = torch.full((batch,), width, dtype=torch.int32, device=device)
+    rng = SpeculativeRngState.allocate(device, capacity=batch)
+    rng.generation.fill_(5)
+    completion = CompletionOutputs.allocate((2, batch, VECTOR_TOKENS_FIELD + max(width, 1)), device=device)
+    completion.requested.fill_(1)
+    frame = torch.zeros(1, dtype=torch.int32, device=device)
+    sequence = torch.ones(1, dtype=torch.int64, device=device)
 
-    def _make_ar(scale: float):
-        def _op(src: torch.Tensor, dst: torch.Tensor | None = None) -> torch.Tensor:
-            out = torch.empty_like(src) if dst is None else dst
-            out.copy_(src * scale)
-            ar_calls.append((int(src.shape[0]), int(src.shape[1]), src.data_ptr(), out.data_ptr()))
-            return out
+    gen = torch.Generator(device=device).manual_seed(77 + width)
+    target_logits = torch.randn((batch, width, vocab), generator=gen, device=device, dtype=torch.float32) * 2.0
+    draft_step_logits = torch.randn((batch, width - 1, vocab), generator=gen, device=device, dtype=torch.float32) * 2.0
 
-        return _op
+    drafts = torch.zeros((batch, width - 1), dtype=torch.int64, device=device)
+    q_buf = torch.zeros((batch, width - 1, vocab), dtype=torch.float32, device=device)
+    q_valid = torch.zeros((batch, width - 1), dtype=torch.bool, device=device)
+    q_ns = torch.zeros((batch, width - 1, NORM_STATS_WORDS), dtype=torch.float32, device=device)
+    p_buf = torch.empty((batch, width, vocab), dtype=torch.float32, device=device)
+    p_valid = torch.empty((batch, width), dtype=torch.bool, device=device)
+    p_ns = torch.empty((batch, width, NORM_STATS_WORDS), dtype=torch.float32, device=device)
+    raw_lse = torch.empty((batch, width), dtype=torch.float32, device=device)
+    seeds = state.seed.view(torch.int64) ^ DRAFT_RNG_DOMAIN
+    offsets = torch.zeros((batch,), dtype=torch.int64, device=device)
 
-    def _make_ag(rows: int, vocab: int):
-        def _op(local_logits: torch.Tensor, dst: torch.Tensor) -> torch.Tensor:
-            half = int(local_logits.shape[1])
-            dst[:, :half].copy_(local_logits)
-            dst[:, half:].copy_(local_logits + 1.0)
-            ag_calls.append((rows, local_logits.data_ptr(), dst.data_ptr()))
-            return dst
-
-        return _op
-
-    coll = _MTPCollectives.__new__(_MTPCollectives)
-    coll._dim = 16
-    coll._latent_dim = 8
-    coll._dim_ar = {1: _make_ar(2.0), 4: _make_ar(2.0)}
-    coll._latent_ar = {1: _make_ar(3.0), 4: _make_ar(3.0)}
-    coll._vocab_ag = {1: _make_ag(1, 32), 4: _make_ag(4, 32)}
-
-    # Disjoint out= path writes directly into dst without mutating src or allocating a temporary.
-    src_d = torch.ones((1, 16), dtype=torch.bfloat16)
-    dst_d = torch.zeros((1, 16), dtype=torch.bfloat16)
-    res_d = coll.all_reduce(src_d, out=dst_d)
-    assert res_d is dst_d
-    assert torch.equal(dst_d, torch.full_like(dst_d, 2.0))
-    assert torch.equal(src_d, torch.ones_like(src_d))
-    assert ar_calls[-1] == (1, 16, src_d.data_ptr(), dst_d.data_ptr())
-
-    # Single-argument in-place path mutates and returns src.
-    src_l = torch.ones((4, 8), dtype=torch.bfloat16)
-    res_l = coll.all_reduce(src_l)
-    assert res_l is src_l
-    assert torch.equal(src_l, torch.full_like(src_l, 3.0))
-
-    # vocab_all_gather dispatches by row count directly into caller out buffer.
-    local_1 = torch.full((1, 16), 5.0, dtype=torch.float32)
-    full_1 = torch.zeros((1, 32), dtype=torch.float32)
-    out_1 = coll.vocab_all_gather(local_1, full_1)
-    assert out_1 is full_1
-    assert torch.equal(full_1[:, :16], local_1)
-    assert torch.equal(full_1[:, 16:], local_1 + 1.0)
-    assert ag_calls[-1] == (1, local_1.data_ptr(), full_1.data_ptr())
-
-    # Unprepared shapes fail closed.
-    with pytest.raises(KeyError):
-        coll.all_reduce(torch.zeros((2, 16), dtype=torch.bfloat16))
-    with pytest.raises(KeyError):
-        coll.vocab_all_gather(torch.zeros((2, 16), dtype=torch.float32), torch.zeros((2, 32), dtype=torch.float32))
-
-    # Exercise PreparedMistral5MTP lane selection, full_logits_buffer slicing, and prefill_cache_only guard.
-    mtp = PreparedMistral5MTP.__new__(PreparedMistral5MTP)
-    lane_1 = SimpleNamespace(rows=1)
-    lane_4 = SimpleNamespace(rows=4)
-    abs_4 = SimpleNamespace(rows=4)
-    abs_32 = SimpleNamespace(rows=32)
-    prefill_lane = SimpleNamespace(rows=256)
-    mtp.max_batch_size = 4
-    mtp.max_prefill_tokens = 256
-    mtp._decode_capacities = (1, 4)
-    mtp._decode_lanes = {1: lane_1, 4: lane_4}
-    mtp._absorb_capacities = (4, 32, 256)
-    mtp._absorb_lanes = {4: abs_4, 32: abs_32}
-    mtp._prefill = prefill_lane
-    mtp._full_logits = torch.zeros((4, 32), dtype=torch.float32)
-
-    assert mtp.decode_lane(1) is lane_1
-    assert mtp.decode_lane(2) is lane_4
-    assert mtp.decode_lane(4) is lane_4
-    assert mtp.absorb_lane(1) is abs_4
-    assert mtp.absorb_lane(4) is abs_4
-    assert mtp.absorb_lane(16) is abs_32
-    assert mtp.absorb_lane(256) is prefill_lane
-    buf_1 = mtp.full_logits_buffer(1)
-    assert buf_1.shape == (1, 32) and buf_1.data_ptr() == mtp._full_logits.data_ptr()
-
-    with pytest.raises(ValueError):
-        mtp.decode_lane(5)
-    with pytest.raises(ValueError):
-        mtp.absorb_lane(257)
-    with pytest.raises(RuntimeError):
-        mtp.prefill(
-            torch.zeros((4,), dtype=torch.int64),
-            torch.zeros((4, 16), dtype=torch.bfloat16),
-            page_table=torch.zeros((1,), dtype=torch.int32),
-            cache_only=False,
+    proposal = None
+    if width > 1:
+        proposal = PreparedVocabularySoftmax(
+            draft_step_logits[:, :1, :].expand(batch, width - 1, -1),
+            q_buf,
+            q_valid,
+            state,
+            slots,
+            epochs,
+            live,
+            drafts,
+            start=0,
+            runtime=None,
+            session=None,
+            coordinator=None,
+            name=f"test.prop.w{width}",
+            seeds=seeds,
+            offsets=offsets,
+            tokens=drafts,
+            norm_stats=q_ns,
+            token_limits=limits,
         )
+        proposal.prepare()
+
+    target = PreparedVocabularySoftmax(
+        target_logits,
+        p_buf,
+        p_valid,
+        state,
+        slots,
+        epochs,
+        live,
+        drafts,
+        start=0,
+        runtime=None,
+        session=None,
+        coordinator=None,
+        name=f"test.tgt.w{width}",
+        apply_filters=True,
+        norm_stats=p_ns,
+        raw_lse=raw_lse,
+        logprob_requested=completion.requested,
+        token_limits=limits,
+    )
+    target.prepare()
+
+    verify = PreparedVocabularyBlockVerification(
+        q_buf,
+        drafts,
+        p_buf,
+        state,
+        slots,
+        epochs,
+        live,
+        start=0,
+        runtime=None,
+        session=None,
+        coordinator=None,
+        name=f"test.ver.w{width}",
+        rng=rng,
+        draft_valid=q_valid,
+        target_valid=p_valid,
+        token_limits=limits,
+        draft_norm_stats=q_ns,
+        target_norm_stats=p_ns,
+    )
+    verify.prepare()
+
+    logprobs = PreparedVocabularyParallelLogprobs(
+        target_logits,
+        completion,
+        slots,
+        epochs,
+        live,
+        frame,
+        vocabulary=vocab,
+        offset=0,
+        runtime=None,
+        session=None,
+        coordinator=None,
+        name=f"test.lp.w{width}",
+        raw_lse=raw_lse,
+    )
+    candidates_example = torch.zeros((batch, width), dtype=torch.int64, device=device)
+    commit = PreparedSpeculativeCommit(
+        state,
+        verify.output,
+        candidates_example,
+        slots,
+        epochs,
+        live,
+        completion,
+        frame,
+        sequence,
+        logprobs=logprobs,
+        rng=rng,
+        token_limits=limits,
+    )
+    commit.prepare()
+    if proposal is not None:
+        proposal.functional(session=None)
+    target.functional(session=None)
+    verify.functional(session=None)
+    commit.functional(session=None)
+
+    # Row 0: Mistral 5 default (temp=1.0, top_p=1.0, top_k=-1, min_p=0.005); Row 1: greedy (temp=0.0).
+    state.parameters[0].copy_(torch.tensor([1.0, 1.0, 0.005, 1.0, 0.0, 0.0], device=device))
+    state.top_k[0] = -1
+    state.parameters[1].copy_(torch.tensor([0.0, 1.0, 0.005, 1.0, 0.0, 0.0], device=device))
+    state.top_k[1] = -1
+
+    gates = proposal.prepare_proposal_step_gates(limits, valid=q_valid, tokens=drafts) if proposal is not None else None
+    for step in range(width - 1):
+        assert proposal is not None
+        proposal.run_step(
+            step,
+            draft_step_logits[:, step : step + 1, :].expand(batch, width - 1, -1),
+            drafts,
+            seeds=seeds,
+            offsets=offsets,
+            tokens=drafts,
+            probabilities=q_buf,
+            valid=q_valid,
+            norm_stats=q_ns,
+            token_limits=limits,
+            step_gates=gates,
+        )
+
+    p_out, pv_out, _ = target.run(target_logits, drafts, norm_stats=p_ns, token_limits=limits, raw_lse=raw_lse)
+    acc = verify.run(q_buf, drafts, p_out, q_valid, pv_out, token_limits=limits, draft_norm_stats=q_ns, target_norm_stats=p_ns)
+    candidates = torch.cat((state.pending_token[:, None], drafts), dim=1)
+    committed = commit(target_logits, acceptance=acc, inputs=candidates, raw_lse=raw_lse)
+    torch.cuda.synchronize(device)
+
+    assert pv_out.all()
+    assert acc.valid.all()
+    assert (committed.emitted_count >= 1).all()
+    # Raw LSE matches exact FP64 logsumexp on unfiltered FP32 target logits.
+    ref_lse = torch.logsumexp(target_logits.double(), dim=-1).float()
+    torch.testing.assert_close(raw_lse, ref_lse, rtol=1e-5, atol=1e-5)
+    # Row 0 (min_p=0.005) filtered probabilities match exact FP64 min_p filtering.
+    r0_scores = target_logits[0].double()
+    r0_max = r0_scores.max(dim=-1, keepdim=True).values
+    r0_keep = torch.exp(r0_scores - r0_max) >= 0.005
+    r0_masked = torch.where(r0_keep, r0_scores, torch.full_like(r0_scores, -float("inf")))
+    r0_ref_probs = torch.softmax(r0_masked, dim=-1).float()
+    r0_got_probs = torch.exp(p_out[0] - p_ns[0, :, 0:1]) / p_ns[0, :, 1:2]
+    torch.testing.assert_close(r0_got_probs, r0_ref_probs, rtol=1e-4, atol=1e-5)
+    # Row 1 (greedy temp=0) emits exact argmax token at position 0.
+    assert int(acc.token_ids[1, 0].item()) == int(target_logits[1, 0].argmax().item())
+    # Published raw logprobs match exact FP64 (raw_logit - raw_lse) for emitted tokens.
+    assert completion.logprobs is not None
+    for row_idx in range(batch):
+        emitted_tok = int(committed.emitted_ids[row_idx, 0].item())
+        assert int(completion.logprobs[0, row_idx, 0, 0].item()) == emitted_tok
+        got_lp = float(completion.logprobs[0, row_idx, 0, 1:2].view(torch.float32).item())
+        ref_lp = float((target_logits[row_idx, 0, emitted_tok].double() - ref_lse[row_idx, 0].double()).item())
+        assert abs(got_lp - ref_lp) < 1e-4, f"row {row_idx} logprob mismatch: {got_lp} vs {ref_lp}"
