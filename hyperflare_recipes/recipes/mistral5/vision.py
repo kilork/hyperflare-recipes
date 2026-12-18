@@ -458,6 +458,8 @@ class PixtralVisionWeights:
     adapter_w_in: torch.Tensor
     adapter_w_out: torch.Tensor
     allocated_bytes: int
+    mapped_host_bytes: int = 0
+    host_regions: tuple[object, ...] = ()
 
     @classmethod
     def from_reader(
@@ -466,11 +468,25 @@ class PixtralVisionWeights:
         device: torch.device | str,
         *,
         spec: PixtralVisionSpec | None = None,
+        host_allocator=None,
     ) -> PixtralVisionWeights:
-        """Assemble persistent fused BF16 weights from a name -> tensor reader."""
+        """Assemble persistent fused BF16 weights from a name -> tensor reader.
+
+        With ``host_allocator``, every weight lives in device-visible mapped host
+        memory instead of GPU-resident persistent storage; kernels read it through
+        the returned CUDA aliases.
+        """
         cfg = PixtralVisionSpec() if spec is None else spec
         target_device = torch.device(device)
-        before = allocated_tensor_bytes(target_device) if target_device.type == "cuda" else 0
+        before = allocated_tensor_bytes(target_device) if target_device.type == "cuda" and host_allocator is None else 0
+        host_regions: list[object] = []
+
+        def allocate(name: str, shape: tuple[int, ...], dtype: torch.dtype) -> torch.Tensor:
+            if host_allocator is not None:
+                region = host_allocator(name, shape, dtype)
+                host_regions.append(region)
+                return region.device_view
+            return persistent_empty(shape, dtype, target_device)
 
         def expect_bf16(name: str, expected_shape: tuple[int, ...]) -> torch.Tensor:
             tensor = read_tensor(name)
@@ -480,16 +496,16 @@ class PixtralVisionWeights:
                 raise ValueError(f"{name}: expected shape {expected_shape}, got {tuple(tensor.shape)}")
             return tensor
 
-        def copy_persistent(tensor: torch.Tensor) -> torch.Tensor:
-            dest = persistent_empty(tuple(tensor.shape), tensor.dtype, target_device)
+        def copy_persistent(name: str, tensor: torch.Tensor) -> torch.Tensor:
+            dest = allocate(name, tuple(tensor.shape), tensor.dtype)
             dest.copy_(tensor)
             record_numeric_tensor(dest)
             return dest
 
-        def cat_persistent(tensors: Sequence[torch.Tensor]) -> torch.Tensor:
+        def cat_persistent(name: str, tensors: Sequence[torch.Tensor]) -> torch.Tensor:
             total_rows = sum(t.shape[0] for t in tensors)
             cols = tensors[0].shape[1]
-            dest = persistent_empty((total_rows, cols), tensors[0].dtype, target_device)
+            dest = allocate(name, (total_rows, cols), tensors[0].dtype)
             offset = 0
             for t in tensors:
                 dest.narrow(0, offset, t.shape[0]).copy_(t)
@@ -505,23 +521,23 @@ class PixtralVisionWeights:
             "vision_encoder.patch_conv.weight",
             (h, cfg.num_channels, cfg.patch_size, cfg.patch_size),
         )
-        patch_conv = copy_persistent(patch_conv_4d.reshape(h, cfg.patch_features))
-        ln_pre = copy_persistent(expect_bf16("vision_encoder.ln_pre.weight", (h,)))
+        patch_conv = copy_persistent("vision_encoder.patch_conv.weight", patch_conv_4d.reshape(h, cfg.patch_features))
+        ln_pre = copy_persistent("vision_encoder.ln_pre.weight", expect_bf16("vision_encoder.ln_pre.weight", (h,)))
 
         layers: list[PixtralLayerWeights] = []
         for idx in range(cfg.num_hidden_layers):
             prefix = f"vision_encoder.transformer.layers.{idx}"
-            attention_norm = copy_persistent(expect_bf16(f"{prefix}.attention_norm.weight", (h,)))
+            attention_norm = copy_persistent(f"{prefix}.attention_norm.weight", expect_bf16(f"{prefix}.attention_norm.weight", (h,)))
             wq = expect_bf16(f"{prefix}.attention.wq.weight", (h, h))
             wk = expect_bf16(f"{prefix}.attention.wk.weight", (h, h))
             wv = expect_bf16(f"{prefix}.attention.wv.weight", (h, h))
-            qkv = cat_persistent((wq, wk, wv))
-            wo = copy_persistent(expect_bf16(f"{prefix}.attention.wo.weight", (h, h)))
-            ffn_norm = copy_persistent(expect_bf16(f"{prefix}.ffn_norm.weight", (h,)))
+            qkv = cat_persistent(f"{prefix}.attention.qkv", (wq, wk, wv))
+            wo = copy_persistent(f"{prefix}.attention.wo.weight", expect_bf16(f"{prefix}.attention.wo.weight", (h, h)))
+            ffn_norm = copy_persistent(f"{prefix}.ffn_norm.weight", expect_bf16(f"{prefix}.ffn_norm.weight", (h,)))
             w1 = expect_bf16(f"{prefix}.feed_forward.w1.weight", (inter, h))
             w3 = expect_bf16(f"{prefix}.feed_forward.w3.weight", (inter, h))
-            gate_up = cat_persistent((w1, w3))
-            down = copy_persistent(expect_bf16(f"{prefix}.feed_forward.w2.weight", (h, inter)))
+            gate_up = cat_persistent(f"{prefix}.feed_forward.gate_up", (w1, w3))
+            down = copy_persistent(f"{prefix}.feed_forward.w2.weight", expect_bf16(f"{prefix}.feed_forward.w2.weight", (h, inter)))
             layers.append(
                 PixtralLayerWeights(
                     attention_norm=attention_norm,
@@ -532,23 +548,29 @@ class PixtralVisionWeights:
                 )
             )
 
-        pre_mm_projector_norm = copy_persistent(expect_bf16("pre_mm_projector_norm.weight", (h,)))
+        pre_mm_projector_norm = copy_persistent("pre_mm_projector_norm.weight", expect_bf16("pre_mm_projector_norm.weight", (h,)))
 
         # Checkpoint stores patch_merger columns in F.unfold channel-major order [hidden, dh, dw].
         # Helios delivers patches in 2x2 spatial merge-block order [dh, dw, hidden]; permute once
         # at load time so patch merging runs as a single contiguous GEMM with no runtime transpose.
         raw_merger = expect_bf16("patch_merger.merging_layer.weight", (h, h * m2))
         permuted_merger = raw_merger.view(h, h, m2).permute(0, 2, 1).reshape(h, h * m2).contiguous()
-        patch_merger = copy_persistent(permuted_merger)
+        patch_merger = copy_persistent("patch_merger.merging_layer.weight", permuted_merger)
 
         adapter_w_in = copy_persistent(
-            expect_bf16("vision_language_adapter.w_in.weight", (cfg.text_hidden_size, h))
+            "vision_language_adapter.w_in.weight",
+            expect_bf16("vision_language_adapter.w_in.weight", (cfg.text_hidden_size, h)),
         )
         adapter_w_out = copy_persistent(
-            expect_bf16("vision_language_adapter.w_out.weight", (cfg.text_hidden_size, cfg.text_hidden_size))
+            "vision_language_adapter.w_out.weight",
+            expect_bf16("vision_language_adapter.w_out.weight", (cfg.text_hidden_size, cfg.text_hidden_size)),
         )
 
-        if target_device.type == "cuda":
+        if host_allocator is not None:
+            if target_device.type == "cuda":
+                torch.cuda.synchronize(target_device)
+            allocated = 0
+        elif target_device.type == "cuda":
             torch.cuda.synchronize(target_device)
             allocated = allocated_tensor_bytes(target_device) - before
         else:
@@ -584,6 +606,8 @@ class PixtralVisionWeights:
             adapter_w_in=adapter_w_in,
             adapter_w_out=adapter_w_out,
             allocated_bytes=allocated,
+            mapped_host_bytes=sum(int(region.nbytes) for region in host_regions),
+            host_regions=tuple(host_regions),
         )
 
     @classmethod
@@ -592,6 +616,7 @@ class PixtralVisionWeights:
         loader: Any,
         *,
         spec: object | None = None,
+        host_allocator=None,
     ) -> PixtralVisionWeights:
         """Load persistent vision weights through a DirectWeightLoader instance."""
         cfg = PixtralVisionSpec.from_config(spec)
@@ -599,6 +624,7 @@ class PixtralVisionWeights:
             lambda name: loader.load_tensor(name, temporary=True),
             loader.device,
             spec=cfg,
+            host_allocator=host_allocator,
         )
 
 

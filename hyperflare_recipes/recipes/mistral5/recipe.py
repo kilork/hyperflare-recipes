@@ -30,8 +30,12 @@ from hyperflare_recipes.parameters import (
     mxfp8_packed_bytes,
 )
 
-# Replicated Pixtral vision tower + patch merger + adapter resident bytes per rank.
-_VISION_BYTES = 3_339_231_232
+# Replicated Pixtral vision tower + patch merger + adapter weights (mapped host per rank).
+_VISION_WEIGHT_BYTES = 3_339_231_232
+# GPU-resident vision scratch (12,100 patches), upload inputs, rotary cache, and metadata per rank.
+_VISION_BYTES = 941_467_248
+# Replicated tok_embeddings table (mapped host per rank).
+_EMBEDDING_BYTES = 262_144 * 3_072 * 2
 # Per-request vision feature arena slot: 16,384 merged features * 3,072 hidden * BF16.
 _VISION_SLOT_BYTES = 16_384 * 3_072 * 2
 # Rough fixed overhead beyond resident weights, continuation rows, and KV pages (scratch, graphs, CUDA context).
@@ -45,8 +49,8 @@ _HIDDEN_SIZE = 3_072
 _CHECKPOINT_REPO = "mistralai/NemoChonk-Nano-95B-A7B-Preview"
 _CHECKPOINT_REVISION = "9cd610c3f4de49ebdaed5ca745acee74757713d6"
 _STORED_BYTES = 63_283_851_710
-# Sharded text backbone + MTP bytes; replicated Pixtral vision weights are tracked per rank via RankCosts.vision_bytes.
-_DEVICE_BYTES = 59_944_620_478
+# Sharded text backbone + MTP bytes; tok_embeddings and Pixtral vision weights live in mapped host.
+_DEVICE_BYTES = 59_944_620_478 - _EMBEDDING_BYTES
 _DRAFT_BYTES = 1_878_470_656
 # Routed-expert weight + scale bytes across the 28 Shortcut Latent MoE blocks:
 # 28 layers * 512 experts * (w1 [4096,384] + s1 [4096,24] + w2 [768,2048] + s2 [768,128]) uint8.
@@ -75,6 +79,7 @@ def _draft_head_bytes(fmt: str, world_size: int) -> int:
     raise ValueError(f"unsupported Mistral 5 draft head quantization format: {fmt!r}")
 
 
+
 def _rank_costs(state_row_bytes: int, page_bytes: int) -> RankCosts:
     return RankCosts(
         state_row_bytes=state_row_bytes,
@@ -93,6 +98,7 @@ def _checkpoint(alias: str) -> Checkpoint:
         architecture="Mistral5ForConditionalGeneration",
         stored_bytes=_STORED_BYTES,
         device_bytes=_DEVICE_BYTES,
+        mapped_host_bytes=_EMBEDDING_BYTES + _VISION_WEIGHT_BYTES,
         draft_bytes=_DRAFT_BYTES,
     )
 

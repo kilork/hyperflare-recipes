@@ -1987,6 +1987,19 @@ def prepare_rank(
         )
 
     cleanup = _RankCleanup(device)
+    host_regions: list[object] = []
+    if core_storage is not None:
+        def host_allocate(name, shape, dtype):
+            region = core_storage.host_allocate(name, shape, dtype)
+            host_regions.append(region)
+            return region
+    else:
+        def host_allocate(name, shape, dtype):
+            from ignition.preparation.storage_views import MappedHostAllocation
+
+            region = MappedHostAllocation(tuple(shape), dtype, device, write_combined=False)
+            host_regions.append(region)
+            return region
     from hyperflare_recipes.components.tiered_moe_offload import TieredMoeAttachment
 
     tiered = TieredMoeAttachment.configure(
@@ -2021,6 +2034,7 @@ def prepare_rank(
                 draft_head_quantization=config.draft_head_quantization,
                 gdp_quantization=config.gdp_quantization,
                 tiered_packer=tiered.packer,
+                host_allocator=host_allocate,
                 progress=progress,
             )
             if config.language_model_only:
@@ -2033,7 +2047,20 @@ def prepare_rank(
                     prefixes=VISION_WEIGHT_PREFIXES,
                     progress=progress,
                 ) as vision_loader:
-                    vision_weights = PixtralVisionWeights.load(vision_loader, spec=vision_spec)
+                    vision_weights = PixtralVisionWeights.load(
+                        vision_loader, spec=vision_spec, host_allocator=host_allocate,
+                    )
+            if progress is not None:
+                if weights.embedding_host_region is not None:
+                    progress(
+                        f"Host-mapped tok_embeddings: "
+                        f"{weights.mapped_host_bytes / (1 << 30):.3f} GiB per rank"
+                    )
+                if vision_weights is not None and vision_weights.mapped_host_bytes:
+                    progress(
+                        f"Host-mapped vision weights: "
+                        f"{vision_weights.mapped_host_bytes / (1 << 30):.3f} GiB per rank"
+                    )
         tiered.bind_weights(weights, device=device, core_storage=core_storage)
         torch.cuda.empty_cache()
         return _prepare_rank_body(
@@ -2052,6 +2079,7 @@ def prepare_rank(
             vision_weights=vision_weights,
             tiered=tiered,
             cleanup=cleanup,
+            host_regions=host_regions,
         )
     except BaseException:
         cleanup.close()
@@ -2108,6 +2136,7 @@ def _prepare_rank_body(
     vision_weights,
     tiered,
     cleanup: _RankCleanup,
+    host_regions=(),
 ) -> PreparedModel:
     with phase(progress, "Allocate model state and collectives"):
         layout = continuation_layout(
@@ -2679,11 +2708,15 @@ def _prepare_rank_body(
 
     free, total = torch.cuda.mem_get_info(device)
     weights_bytes = weights.allocated_bytes + (0 if vision_weights is None else vision_weights.allocated_bytes)
+    mapped_host_bytes = weights.mapped_host_bytes + (
+        0 if vision_weights is None else vision_weights.mapped_host_bytes
+    )
     memory = {
         "rank": rank,
         "world_size": shard.world_size,
         "device": device_ordinal,
         "weights_bytes": weights_bytes,
+        "mapped_host_bytes": mapped_host_bytes,
         "continuation_bytes": pool.backing.nbytes,
         "state_rows": state_rows,
         "state_row_bytes": layout.row_bytes,
@@ -2760,7 +2793,7 @@ def _prepare_rank_body(
         session=session,
         server_config=server_config,
         memory_report=memory,
-        close_resources=(*close_resources, *tiered.close_resources()),
+        close_resources=(*close_resources, *tiered.close_resources(), *host_regions),
         export_zero_ranges=(*storage_ranges(zero_tensors), *completion.zero_ranges(), *tiered.zero_ranges()),
         resources=(
             weights,
@@ -2788,6 +2821,7 @@ def _prepare_rank_body(
             vision_prefill,
             vision_rotary,
             vision_owners,
+            host_regions,
             prefill_decoders,
             decode_decoders,
             speculative_rounds,

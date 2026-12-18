@@ -7,6 +7,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import dataclass
+import math
 
 import torch
 import triton
@@ -243,6 +244,41 @@ class Mistral5Metadata:
         return count
 
 
+class _ScratchOverlay:
+    """Bump-allocate non-overlapping tensor views into one shared raw arena."""
+
+    def __init__(self, raw: torch.Tensor) -> None:
+        self.raw = raw
+        self.offset = 0
+
+    def rewind(self) -> None:
+        self.offset = 0
+
+    def zeros(self, shape: tuple[int, ...], dtype: torch.dtype) -> torch.Tensor:
+        nbytes = math.prod(shape) * dtype.itemsize
+        start = (self.offset + 255) // 256 * 256
+        stop = start + nbytes
+        if stop > self.raw.numel():
+            raise ValueError("overlaid decoder scratch exceeds its shared arena")
+        self.offset = stop
+        if nbytes == 0:
+            return torch.empty(shape, dtype=dtype, device=self.raw.device)
+        return self.raw.narrow(0, start, nbytes).view(dtype).view(shape)
+
+
+class _CountingArena:
+    """Size one scratch group without allocating its tensors."""
+
+    def __init__(self) -> None:
+        self.offset = 0
+
+    def zeros(self, shape: tuple[int, ...], dtype: torch.dtype) -> torch.Tensor:
+        nbytes = math.prod(shape) * dtype.itemsize
+        start = (self.offset + 255) // 256 * 256
+        self.offset = start + nbytes
+        return torch.empty(shape, dtype=dtype, device="meta")
+
+
 @dataclass(frozen=True)
 class DecoderScratch:
     """Shared fixed-address activation scratch across all 40 Mistral 5 decoder blocks."""
@@ -304,18 +340,58 @@ class DecoderScratch:
                 else torch.zeros((eff_logit_rows, config.vocab_size), dtype=logits_dtype, device=device)
             )
 
-        dense_ffn = UngatedMLPScratch.allocate(
-            tokens,
-            dim,
-            config.hidden_dim // world_size,
-            device,
-            allocate_w2_mx=allocate_w2_mx,
-            allocate_intermediate=allocate_intermediate,
+        def build_gdp(buffers):
+            return GDPScratch.allocate(
+                tokens,
+                dim,
+                config.gdp,
+                device,
+                world_size=world_size,
+                buffers=buffers,
+                include_mxfp8_gated=include_mxfp8_gdp_gated,
+                include_bf16_gated=include_bf16_gdp_gated,
+            )
+
+        def build_sparse_mqa(buffers):
+            return SparseMQAScratch.allocate(
+                tokens, config, device, world_size=world_size, has_indexer=True, buffers=buffers,
+            )
+
+        def build_dense_ffn(buffers):
+            scratch = UngatedMLPScratch.allocate(
+                tokens,
+                dim,
+                config.hidden_dim // world_size,
+                device,
+                buffers=buffers,
+                allocate_w2_mx=allocate_w2_mx,
+                allocate_intermediate=allocate_intermediate,
+            )
+            if world_size > 1:
+                buffers.zeros((tokens, dim), torch.bfloat16)
+            return scratch
+
+        # GDP, Sparse MQA, and dense FFN scratch are mutually exclusive within a
+        # decoder pass; overlay them in one raw arena sized for the largest group.
+        def group_bytes(build) -> int:
+            counter = _CountingArena()
+            build(counter)
+            return counter.offset
+
+        raw = torch.zeros(
+            (max(group_bytes(build_gdp), group_bytes(build_sparse_mqa), group_bytes(build_dense_ffn)),),
+            dtype=torch.uint8,
+            device=device,
         )
+        overlay = _ScratchOverlay(raw)
+        overlay.rewind()
+        gdp = build_gdp(overlay)
+        overlay.rewind()
+        sparse_mqa = build_sparse_mqa(overlay)
+        overlay.rewind()
+        dense_ffn = build_dense_ffn(overlay)
         reduced_dense_ffn = (
-            dense_ffn.output
-            if world_size == 1
-            else torch.zeros((tokens, dim), dtype=torch.bfloat16, device=device)
+            dense_ffn.output if world_size == 1 else overlay.zeros((tokens, dim), torch.bfloat16)
         )
         return cls(
             embed_out=torch.zeros((tokens, dim), dtype=torch.bfloat16, device=device),
@@ -329,16 +405,8 @@ class DecoderScratch:
             selected_hidden=selected_hidden,
             local_logits=local_logits,
             logits=logits,
-            gdp=GDPScratch.allocate(
-                tokens,
-                dim,
-                config.gdp,
-                device,
-                world_size=world_size,
-                include_mxfp8_gated=include_mxfp8_gdp_gated,
-                include_bf16_gated=include_bf16_gdp_gated,
-            ),
-            sparse_mqa=SparseMQAScratch.allocate(tokens, config, device, world_size=world_size, has_indexer=True),
+            gdp=gdp,
+            sparse_mqa=sparse_mqa,
             dense_ffn=dense_ffn,
             reduced_dense_ffn=reduced_dense_ffn,
             moe=LatentMoEScratch.allocate(

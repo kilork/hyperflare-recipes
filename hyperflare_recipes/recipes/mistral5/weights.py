@@ -378,6 +378,14 @@ class MTPWeights:
     draft_head: object | None = None
 
 
+def _park_on_host(host_allocator, name: str, tensor: torch.Tensor):
+    """Copy a loaded device tensor into device-visible mapped host memory."""
+    region = host_allocator(name, tuple(tensor.shape), tensor.dtype)
+    region.device_view.copy_(tensor)
+    return region
+
+
+
 def _quantize_draft_head(lm_head: torch.Tensor, fmt: str | None) -> object | None:
     """Quantize a rank-local BF16 vocabulary head shard for MTP draft proposals."""
     if fmt is None:
@@ -404,6 +412,8 @@ class Mistral5Weights:
     blocks: tuple[BlockWeights, ...]
     mtp: MTPWeights | None
     allocated_bytes: int
+    embedding_host_region: object | None = None
+    mapped_host_bytes: int = 0
 
     @property
     def layers(self) -> tuple[BlockWeights, ...]:
@@ -422,6 +432,7 @@ class Mistral5Weights:
         draft_head_quantization: str | None = None,
         gdp_quantization: str | None = None,
         tiered_packer=None,
+        host_allocator=None,
         progress=None,
     ) -> Mistral5Weights:
         if draft_head_quantization not in (None, "nvfp4", "mxfp8"):
@@ -441,7 +452,16 @@ class Mistral5Weights:
             include_mtp=include_mtp,
             progress=progress,
         ) as loader:
-            embedding = loader.load_embeddings()
+            embedding_host_region = None
+            if host_allocator is not None:
+                embedding_tensor = loader.load_embeddings(temporary=True)
+                embedding_host_region = _park_on_host(
+                    host_allocator, "tok_embeddings.weight", embedding_tensor,
+                )
+                embedding = embedding_host_region.device_view
+                del embedding_tensor
+            else:
+                embedding = loader.load_embeddings()
             readout_logit, norm = loader.load_readout()
             lm_head = loader.load_lm_head()
             blocks_list: list[BlockWeights] = []
@@ -480,6 +500,8 @@ class Mistral5Weights:
             blocks=blocks,
             mtp=mtp,
             allocated_bytes=allocated_tensor_bytes(device) - before,
+            embedding_host_region=embedding_host_region,
+            mapped_host_bytes=0 if embedding_host_region is None else int(embedding_host_region.nbytes),
         )
 
 
