@@ -119,6 +119,11 @@ def _sample_rows(config: PreparationConfig, slots: int) -> int:
     return max(slots, max((b * w for b, w in config.speculative_shapes), default=slots))
 
 
+def _max_absorb_tokens(config: PreparationConfig, slots: int) -> int:
+    """Return max accepted tokens absorbed by MTP in one speculative decode round."""
+    return max((b * w for b, w in config.speculative_shapes if w > 1), default=slots)
+
+
 def _decode_batch_capacities(config: PreparationConfig, slots: int) -> tuple[int, ...]:
     """Return sorted distinct batch sizes that run MTP draft proposals."""
     batches = sorted({b for b, w in config.speculative_shapes if w > 1})
