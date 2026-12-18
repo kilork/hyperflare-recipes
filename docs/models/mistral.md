@@ -39,11 +39,11 @@
   shifted draft page table). Speculative decode uses a compact accept-absorption
   lane sized to the maximum speculative token capacity rather than the full
   prefill lane; the single-row prefill indexer page table uses a zero-stride
-  view. On tensor-parallel topologies, speculative MTP draft proposals, target
-  verification (with `min_p`/`top_k`/`top_p` filtering and grammar masking),
-  and raw logprobs operate directly on rank-local FP32 vocabulary shards via
-  compact summary all-gathers instead of gathering full 262,144-wide FP32
-  logits. Continuation rows persist GDP recurrent and convolution state, target
+  view. By default MTP reuses the target BF16 `lm_head`; passing
+  `--draft-head-quantization nvfp4` or `mxfp8` prepares a separate quantized
+  A16 vocabulary projection for MTP draft proposals while keeping exact
+  BF16-to-FP32 target verification logits. Continuation rows persist GDP
+  recurrent and convolution state, target
   partial KV pages, and two trailing shifted MTP KV and index pages for prefix
   snapshot and restore.
 - **Frontend and tokenizer:** `hyperflare_recipes/recipes/mistral5/tokenizer.py`
@@ -55,7 +55,8 @@
   `[THINK]`/`[/THINK]` reasoning markers, and `MAX_SIDE_PATCH_MERGE` plus
   `ROW_BROKEN` image layout (`[IMG]`, `[IMG_BREAK]`, `[IMG_END]`).
 - **Flags (`Mistral5Parameters`):** `--native-dense-activations`,
-  `--no-stream-overlap`, plus standard vision and speculation flags
+  `--no-stream-overlap`, `--draft-head-quantization {nvfp4,mxfp8}`, plus
+  standard vision and speculation flags
   (`--language-model-only`, `--image-concurrency`, `--no-mtp`,
   `--mtp-draft-tokens`, `--speculative-token-capacity`).
 - **Qualification:** Presently qualified on single-host SM120 at TP1 and TP2

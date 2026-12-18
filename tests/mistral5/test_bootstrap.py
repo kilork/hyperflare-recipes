@@ -939,366 +939,142 @@ def test_selected_attention_contract_semantic_version_cpu() -> None:
 
 
 @pytest.mark.parametrize("world_size", [1, 2, 4])
-@pytest.mark.parametrize("include_mtp", [False, True])
-def test_sharded_vocab_sampling_collectives_and_sizing_cpu(
-    monkeypatch,
+@pytest.mark.parametrize("fmt", [None, "nvfp4", "mxfp8"])
+def test_draft_head_quantization_parameters_and_weight_budget_cpu(
+    tmp_path,
     world_size: int,
-    include_mtp: bool,
+    fmt: str | None,
 ) -> None:
-    """TP > 1 with MTP enables sharded FP32 sampling, shrinks full-vocab gather to slots, and registers cleanup."""
-    from hyperflare_recipes.components.vocabulary_sampling import sampling_policy_uses_filters
-    from hyperflare_recipes.recipes.mistral5 import bootstrap as m5_bootstrap
+    """Opt-in --draft-head-quantization budgets exact NVFP4/MXFP8 bytes and preserves default BF16 behavior."""
+    from hyperflare_recipes.recipes import ResolvedModel
+    from ignition import planning
+    from ignition.cli import parse_args, preparation
+    from ignition.cli.config import Configuration
+    from ignition.errors import UsageError
+    from ignition.parameters import ParameterContext
 
-    assert sampling_policy_uses_filters(RECIPE.sampling_defaults) is True
+    from hyperflare_recipes.recipes.mistral5.recipe import (
+        _draft_head_bytes,
+        _mxfp8_draft_head_bytes,
+        _nvfp4_draft_head_bytes,
+    )
 
-    params = replace(
+    assert RECIPE.parameters.draft_quantization.draft_head_quantization is None
+    assert RECIPE.parameters.draft_quantization.draft_head_choices == ("nvfp4", "mxfp8")
+
+    # Exact persistent per-rank bytes at TP1/TP2/TP4 for 262,144 x 3,072.
+    assert _nvfp4_draft_head_bytes(1) == 262_144 * 1_536 + 262_144 * 192 + 4
+    assert _nvfp4_draft_head_bytes(2) == 131_072 * 1_536 + 131_072 * 192 + 4
+    assert _nvfp4_draft_head_bytes(4) == 65_536 * 1_536 + 65_536 * 192 + 4
+    assert _mxfp8_draft_head_bytes(1) == 262_144 * 3_072 + 2 * (262_144 * 3_072 // 32)
+    assert _mxfp8_draft_head_bytes(2) == 131_072 * 3_072 + 2 * (131_072 * 3_072 // 32)
+    assert _mxfp8_draft_head_bytes(4) == 65_536 * 3_072 + 2 * (65_536 * 3_072 // 32)
+
+    cfg_path = tmp_path / "flare.toml"
+    cfg_path.write_text("", encoding="utf-8")
+    configuration = Configuration.load(cfg_path)
+    model = ResolvedModel(RECIPE, RECIPE.checkpoints[0])
+    flags = [] if fmt is None else ["--draft-head-quantization", fmt]
+    args = parse_args(["export", "nemochonk-nano", *flags], recipes=(RECIPE,))
+    params = preparation.resolve_parameters(model, args, configuration)
+    assert params.draft_quantization.draft_head_quantization == fmt
+
+    devices = tuple(
+        planning.Gpu(i, "NVIDIA RTX PRO 5000 Blackwell", f"GPU-{i:04d}", 96 << 30, 95 << 30, (12, 0))
+        for i in range(world_size)
+    )
+    host = preparation.Host(devices, None)
+    gpu_sel = ",".join(str(i) for i in range(world_size))
+    base_plan = preparation.derive(configuration, model, host, gpus=gpu_sel, parameters=RECIPE.parameters)
+    plan = preparation.derive(configuration, model, host, gpus=gpu_sel, parameters=params)
+    expected_extra = 0 if fmt is None else _draft_head_bytes(fmt, world_size)
+    assert plan.weights_bytes - base_plan.weights_bytes == expected_extra
+    assert plan.to_dict()["speculation"]["draft_head_quantization"] == fmt
+
+    ctx = ParameterContext(recipe=RECIPE, checkpoint=RECIPE.checkpoints[0], world_size=world_size, root=params)
+    if fmt is None:
+        assert "--draft-head-quantization" not in params.reproduction_args(ctx)
+    else:
+        assert "--draft-head-quantization" in params.reproduction_args(ctx)
+        assert fmt in params.reproduction_args(ctx)
+
+    # Disabling speculation rejects --draft-head-quantization cleanly.
+    if fmt is not None:
+        no_mtp_args = parse_args(
+            ["export", "nemochonk-nano", "--no-mtp", "--draft-head-quantization", fmt],
+            recipes=(RECIPE,),
+        )
+        with pytest.raises(UsageError):
+            preparation.resolve_parameters(model, no_mtp_args, configuration)
+
+
+def test_draft_head_quantization_config_weight_container_and_mtp_helpers_cpu() -> None:
+    """PreparationConfig, Mistral5Weights, MTPWeights weight container, and MTP head helpers validate cleanly."""
+    from hyperflare_recipes.recipes.mistral5.mlp import UngatedMLPWeights
+    from hyperflare_recipes.recipes.mistral5.mtp import _lm_head_device, _lm_head_out_features
+    from hyperflare_recipes.recipes.mistral5.weights import (
+        MTPWeights,
+        Mistral5Weights,
+        SparseMQAWeights,
+        _quantize_draft_head,
+    )
+    from ignition.preparation.rebuild_manifest import declare_weights, declared_views
+
+    # PreparationConfig validation.
+    params_nvfp4 = replace(
         RECIPE.parameters,
-        max_concurrency=8,
-        speculation=RECIPE.parameters.speculation if include_mtp else None,
+        draft_quantization=replace(RECIPE.parameters.draft_quantization, draft_head_quantization="nvfp4"),
     )
-    cfg = PreparationConfig(parameters=params, devices=tuple(range(world_size)))
-    slots = cfg.request_capacity
-    sample_rows = m5_bootstrap._sample_rows(cfg, slots)
-    use_vp = m5_bootstrap._uses_vocabulary_parallel_sampling(cfg, world_size)
-    assert use_vp is (include_mtp and world_size > 1)
+    cfg_ok = PreparationConfig(parameters=params_nvfp4)
+    assert cfg_ok.draft_head_quantization == "nvfp4"
 
-    if use_vp:
-        assert m5_bootstrap._vocabulary_gather_rows(cfg, slots, world_size=world_size) == slots
-    else:
-        assert m5_bootstrap._vocabulary_gather_rows(cfg, slots, world_size=world_size) == sample_rows
+    with pytest.raises(ValueError, match="enabled MTP speculation"):
+        PreparationConfig(parameters=replace(params_nvfp4, speculation=None))
 
-    assert m5_bootstrap._sampling_summary_columns(world_size, 4) == 64 * world_size
-    assert m5_bootstrap._logprob_summary_columns(world_size) == 512 * world_size
-
-    calls: list[dict[str, object]] = []
-
-    class _FakeGather:
-        def __init__(self, tag: str) -> None:
-            self.tag = tag
-            self.closed = False
-
-        def close(self) -> None:
-            self.closed = True
-
-    monkeypatch.setattr(
-        m5_bootstrap,
-        "create_all_gather_runtime",
-        lambda _group, _device, **kw: calls.append(kw) or _FakeGather(f"ag{len(calls)}"),
+    params_bad = replace(
+        RECIPE.parameters,
+        draft_quantization=replace(RECIPE.parameters.draft_quantization, draft_head_quantization="fp16"),
     )
+    with pytest.raises(ValueError, match="draft_head_quantization"):
+        PreparationConfig(parameters=params_bad)
 
-    cleanup = m5_bootstrap._RankCleanup(torch.device("cpu"))
-    ipc = object()
-    group = None if world_size == 1 else object()
-    sampling_rt, logprob_rt = m5_bootstrap._speculative_sampling_collectives(
-        cfg,
-        slots=slots,
-        world_size=world_size,
-        group=group,
-        device=torch.device("cpu"),
-        coordinator=None if group is None else SimpleNamespace(spans_hosts=False),
-        collective=None,
-        ipc=ipc,
-        cleanup=cleanup,
+    # Mistral5Weights.load validation before touching safetensors.
+    fake_manifest = SimpleNamespace(config=SimpleNamespace(mtp=None))
+    with pytest.raises(ValueError, match="draft_head_quantization"):
+        Mistral5Weights.load(fake_manifest, "cpu", draft_head_quantization="int4")
+    with pytest.raises(ValueError, match="include_mtp=True"):
+        Mistral5Weights.load(fake_manifest, "cpu", include_mtp=False, draft_head_quantization="nvfp4")
+    assert _quantize_draft_head(torch.empty((64, 128), dtype=torch.bfloat16), None) is None
+
+    # MTPWeights weight_container exposes draft_head for rebuild manifest declaration.
+    dummy_t = torch.zeros((4, 4), dtype=torch.bfloat16)
+    dummy_draft_head = torch.ones((64, 128), dtype=torch.uint8)
+    mtp_w = MTPWeights(
+        norm_e=dummy_t,
+        norm_h=dummy_t,
+        linear=dummy_t,
+        norm=dummy_t,
+        attention_norm=dummy_t,
+        attention=SparseMQAWeights(qkv_proj=dummy_t, wo=dummy_t, indexer=None, q_size=4, kv_size=4, local_q_heads=1),
+        ffn_norm=dummy_t,
+        ffn=UngatedMLPWeights(w1=dummy_t, w2=dummy_t),
+        draft_head=dummy_draft_head,
     )
-    if use_vp:
-        assert sampling_rt is not None and logprob_rt is not None
-        assert sampling_rt is not logprob_rt
-        assert calls == [
-            {"max_rows": sample_rows, "columns": 64 * world_size, "ipc": ipc},
-            {"max_rows": sample_rows, "columns": 512 * world_size, "ipc": ipc},
-        ]
-        assert cleanup.collectives == [sampling_rt, logprob_rt]
-        cleanup.close()
-        assert sampling_rt.closed and logprob_rt.closed
-    else:
-        assert sampling_rt is None and logprob_rt is None
-        assert calls == []
+    declared = declare_weights({"mtp": mtp_w}, components={"mtp": "mtp"})
+    views = list(declared_views(declared))
+    assert any(path.endswith("draft_head") and tensor is dummy_draft_head for path, _owner, tensor, _group, _st in views)
 
-    # Multi-host RoCE reuses the shared RoCE collective without allocating extra channels.
-    if use_vp:
-        roce_rt = _FakeGather("roce")
-        calls.clear()
-        s_roce, l_roce = m5_bootstrap._speculative_sampling_collectives(
-            cfg,
-            slots=slots,
-            world_size=world_size,
-            group=group,
-            device=torch.device("cpu"),
-            coordinator=SimpleNamespace(spans_hosts=True),
-            collective=roce_rt,
-            ipc=None,
-        )
-        assert s_roce is roce_rt and l_roce is roce_rt
-        assert calls == []
-
-
-def test_mtp_collectives_skips_vocab_gather_and_decoder_scratch_local_logits_cpu(monkeypatch) -> None:
-    """Sharded speculative mode skips MTP vocab_ag declaration and aliases local_logits in DecoderScratch."""
-    from hyperflare_recipes.recipes.mistral5 import bootstrap as m5_bootstrap
-    from hyperflare_recipes.recipes.mistral5.decoder import DecoderScratch
-
-    ag_calls: list[str] = []
-
-    class _FakeAR:
-        def __init__(self, *_a, **_kw) -> None:
-            pass
-
-        def functional(self, **_kw):
-            return self
-
-    class _FakeAG:
-        def __init__(self, *_a, name: str, **_kw) -> None:
-            ag_calls.append(name)
-
-        def functional(self, **_kw):
-            return self
-
-    monkeypatch.setattr(m5_bootstrap, "PreparedAllReduce", _FakeAR)
-    monkeypatch.setattr(m5_bootstrap, "PreparedAllGather", _FakeAG)
-
-    comm_sharded = m5_bootstrap._MTPCollectives(
-        row_counts=(8, 32, 4096),
-        vocab_rows=8,
-        dim=3072,
-        latent_dim=768,
-        vocab_size=256,
-        local_vocab=128,
-        device=torch.device("cpu"),
-        runtime=SimpleNamespace(world_size=2),
-        vocabulary_runtime=SimpleNamespace(world_size=2),
-        coordinator=None,
-        session=SimpleNamespace(),
-        name="mistral5.mtp",
-        include_vocab_gather=False,
+    # _lm_head_device and _lm_head_out_features handle BF16 Tensor, NVFP4-shaped, and MXFP8-shaped weights.
+    bf16_w = torch.zeros((128, 256), dtype=torch.bfloat16)
+    nvfp4_like = SimpleNamespace(values=torch.zeros((128, 128), dtype=torch.uint8), out_features=128)
+    mxfp8_like = SimpleNamespace(
+        weight=SimpleNamespace(values=torch.zeros((128, 256), dtype=torch.uint8)),
+        out_features=128,
     )
-    assert comm_sharded._vocab_ag is None
-    assert ag_calls == []
-
-    # Verify DecoderScratch(gather_logits=False) omits the full-vocabulary FP32 allocation.
-    cfg = _tiny_mistral5_config()
-    scratch_local = DecoderScratch.allocate(
-        4, cfg, "cpu", world_size=2, logit_rows=4, compute_logits=True, gather_logits=False
-    )
-    assert scratch_local.local_logits is not None
-    assert scratch_local.logits is scratch_local.local_logits
-    assert scratch_local.logits.shape == (4, cfg.vocab_size // 2)
-    assert scratch_local.logits.dtype is torch.float32
-
-    scratch_full = DecoderScratch.allocate(
-        4, cfg, "cpu", world_size=2, logit_rows=4, compute_logits=True, gather_logits=True
-    )
-    assert scratch_full.logits is not scratch_full.local_logits
-    assert scratch_full.logits.shape == (4, cfg.vocab_size)
-
-
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
-@pytest.mark.parametrize("width", [1, 4])
-def test_sharded_fp32_vocab_sampling_and_verification_parity_cuda(width: int) -> None:
-    """Deferred-norm PreparedVocabularySoftmax + BlockVerification + ParallelLogprobs match FP32 reference."""
-    from hyperflare_recipes.components.speculation import (
-        DRAFT_RNG_DOMAIN,
-        PreparedSpeculativeCommit,
-        SpeculativeRngState,
-    )
-    from hyperflare_recipes.components.vocabulary_logprobs import PreparedVocabularyParallelLogprobs
-    from hyperflare_recipes.components.vocabulary_sampling import (
-        NORM_STATS_WORDS,
-        PreparedVocabularyBlockVerification,
-        PreparedVocabularySoftmax,
-    )
-    from ignition.components.completion import CompletionOutputs, VECTOR_TOKENS_FIELD
-    from ignition.components.sampling import RUNNING, DeviceRequestState
-
-    device = torch.device("cuda", 0)
-    batch, vocab = 2, 1024
-    state = DeviceRequestState.allocate(device, vocab_size=vocab, capacity=batch)
-    state.status.fill_(RUNNING)
-    state.generation.fill_(5)
-    state.max_new_tokens.fill_(16)
-    state.consumed_tokens.fill_(4)
-    state.pending_token.copy_(torch.tensor([3, 7], dtype=torch.int64, device=device))
-    state.seed.copy_(torch.tensor([101, 202], dtype=torch.int64, device=device))
-    slots = torch.arange(batch, dtype=torch.int32, device=device)
-    epochs = torch.full((batch,), 5, dtype=torch.int64, device=device)
-    live = torch.tensor([batch], dtype=torch.int32, device=device)
-    limits = torch.full((batch,), width, dtype=torch.int32, device=device)
-    rng = SpeculativeRngState.allocate(device, capacity=batch)
-    rng.generation.fill_(5)
-    completion = CompletionOutputs.allocate((2, batch, VECTOR_TOKENS_FIELD + max(width, 1)), device=device)
-    completion.requested.fill_(1)
-    frame = torch.zeros(1, dtype=torch.int32, device=device)
-    sequence = torch.ones(1, dtype=torch.int64, device=device)
-
-    gen = torch.Generator(device=device).manual_seed(77 + width)
-    target_logits = torch.randn((batch, width, vocab), generator=gen, device=device, dtype=torch.float32) * 2.0
-    draft_step_logits = torch.randn((batch, width - 1, vocab), generator=gen, device=device, dtype=torch.float32) * 2.0
-
-    drafts = torch.zeros((batch, width - 1), dtype=torch.int64, device=device)
-    q_buf = torch.zeros((batch, width - 1, vocab), dtype=torch.float32, device=device)
-    q_valid = torch.zeros((batch, width - 1), dtype=torch.bool, device=device)
-    q_ns = torch.zeros((batch, width - 1, NORM_STATS_WORDS), dtype=torch.float32, device=device)
-    p_buf = torch.empty((batch, width, vocab), dtype=torch.float32, device=device)
-    p_valid = torch.empty((batch, width), dtype=torch.bool, device=device)
-    p_ns = torch.empty((batch, width, NORM_STATS_WORDS), dtype=torch.float32, device=device)
-    raw_lse = torch.empty((batch, width), dtype=torch.float32, device=device)
-    seeds = state.seed.view(torch.int64) ^ DRAFT_RNG_DOMAIN
-    offsets = torch.zeros((batch,), dtype=torch.int64, device=device)
-
-    proposal = None
-    if width > 1:
-        proposal = PreparedVocabularySoftmax(
-            draft_step_logits[:, :1, :].expand(batch, width - 1, -1),
-            q_buf,
-            q_valid,
-            state,
-            slots,
-            epochs,
-            live,
-            drafts,
-            start=0,
-            runtime=None,
-            session=None,
-            coordinator=None,
-            name=f"test.prop.w{width}",
-            seeds=seeds,
-            offsets=offsets,
-            tokens=drafts,
-            norm_stats=q_ns,
-            token_limits=limits,
-        )
-        proposal.prepare()
-
-    target = PreparedVocabularySoftmax(
-        target_logits,
-        p_buf,
-        p_valid,
-        state,
-        slots,
-        epochs,
-        live,
-        drafts,
-        start=0,
-        runtime=None,
-        session=None,
-        coordinator=None,
-        name=f"test.tgt.w{width}",
-        apply_filters=True,
-        norm_stats=p_ns,
-        raw_lse=raw_lse,
-        logprob_requested=completion.requested,
-        token_limits=limits,
-    )
-    target.prepare()
-
-    verify = PreparedVocabularyBlockVerification(
-        q_buf,
-        drafts,
-        p_buf,
-        state,
-        slots,
-        epochs,
-        live,
-        start=0,
-        runtime=None,
-        session=None,
-        coordinator=None,
-        name=f"test.ver.w{width}",
-        rng=rng,
-        draft_valid=q_valid,
-        target_valid=p_valid,
-        token_limits=limits,
-        draft_norm_stats=q_ns,
-        target_norm_stats=p_ns,
-    )
-    verify.prepare()
-
-    logprobs = PreparedVocabularyParallelLogprobs(
-        target_logits,
-        completion,
-        slots,
-        epochs,
-        live,
-        frame,
-        vocabulary=vocab,
-        offset=0,
-        runtime=None,
-        session=None,
-        coordinator=None,
-        name=f"test.lp.w{width}",
-        raw_lse=raw_lse,
-    )
-    candidates_example = torch.zeros((batch, width), dtype=torch.int64, device=device)
-    commit = PreparedSpeculativeCommit(
-        state,
-        verify.output,
-        candidates_example,
-        slots,
-        epochs,
-        live,
-        completion,
-        frame,
-        sequence,
-        logprobs=logprobs,
-        rng=rng,
-        token_limits=limits,
-    )
-    commit.prepare()
-    if proposal is not None:
-        proposal.functional(session=None)
-    target.functional(session=None)
-    verify.functional(session=None)
-    commit.functional(session=None)
-
-    # Row 0: Mistral 5 default (temp=1.0, top_p=1.0, top_k=-1, min_p=0.005); Row 1: greedy (temp=0.0).
-    state.parameters[0].copy_(torch.tensor([1.0, 1.0, 0.005, 1.0, 0.0, 0.0], device=device))
-    state.top_k[0] = -1
-    state.parameters[1].copy_(torch.tensor([0.0, 1.0, 0.005, 1.0, 0.0, 0.0], device=device))
-    state.top_k[1] = -1
-
-    gates = proposal.prepare_proposal_step_gates(limits, valid=q_valid, tokens=drafts) if proposal is not None else None
-    for step in range(width - 1):
-        assert proposal is not None
-        proposal.run_step(
-            step,
-            draft_step_logits[:, step : step + 1, :].expand(batch, width - 1, -1),
-            drafts,
-            seeds=seeds,
-            offsets=offsets,
-            tokens=drafts,
-            probabilities=q_buf,
-            valid=q_valid,
-            norm_stats=q_ns,
-            token_limits=limits,
-            step_gates=gates,
-        )
-
-    p_out, pv_out, _ = target.run(target_logits, drafts, norm_stats=p_ns, token_limits=limits, raw_lse=raw_lse)
-    acc = verify.run(q_buf, drafts, p_out, q_valid, pv_out, token_limits=limits, draft_norm_stats=q_ns, target_norm_stats=p_ns)
-    candidates = torch.cat((state.pending_token[:, None], drafts), dim=1)
-    committed = commit(target_logits, acceptance=acc, inputs=candidates, raw_lse=raw_lse)
-    torch.cuda.synchronize(device)
-
-    assert pv_out.all()
-    assert acc.valid.all()
-    assert (committed.emitted_count >= 1).all()
-    # Raw LSE matches exact FP64 logsumexp on unfiltered FP32 target logits.
-    ref_lse = torch.logsumexp(target_logits.double(), dim=-1).float()
-    torch.testing.assert_close(raw_lse, ref_lse, rtol=1e-5, atol=1e-5)
-    # Row 0 (min_p=0.005) filtered probabilities match exact FP64 min_p filtering.
-    r0_scores = target_logits[0].double()
-    r0_max = r0_scores.max(dim=-1, keepdim=True).values
-    r0_keep = torch.exp(r0_scores - r0_max) >= 0.005
-    r0_masked = torch.where(r0_keep, r0_scores, torch.full_like(r0_scores, -float("inf")))
-    r0_ref_probs = torch.softmax(r0_masked, dim=-1).float()
-    r0_got_probs = torch.exp(p_out[0] - p_ns[0, :, 0:1]) / p_ns[0, :, 1:2]
-    torch.testing.assert_close(r0_got_probs, r0_ref_probs, rtol=1e-4, atol=1e-5)
-    # Row 1 (greedy temp=0) emits exact argmax token at position 0.
-    assert int(acc.token_ids[1, 0].item()) == int(target_logits[1, 0].argmax().item())
-    # Published raw logprobs match exact FP64 (raw_logit - raw_lse) for emitted tokens.
-    assert completion.logprobs is not None
-    for row_idx in range(batch):
-        emitted_tok = int(committed.emitted_ids[row_idx, 0].item())
-        assert int(completion.logprobs[0, row_idx, 0, 0].item()) == emitted_tok
-        got_lp = float(completion.logprobs[0, row_idx, 0, 1:2].view(torch.float32).item())
-        ref_lp = float((target_logits[row_idx, 0, emitted_tok].double() - ref_lse[row_idx, 0].double()).item())
-        assert abs(got_lp - ref_lp) < 1e-4, f"row {row_idx} logprob mismatch: {got_lp} vs {ref_lp}"
+    for w in (bf16_w, nvfp4_like, mxfp8_like):
+        assert _lm_head_out_features(w) == 128
+        assert _lm_head_device(w) == torch.device("cpu")
+    with pytest.raises(TypeError):
+        _lm_head_out_features(object())
+    with pytest.raises(TypeError):
+        _lm_head_device(object())

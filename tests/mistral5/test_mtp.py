@@ -621,7 +621,7 @@ def test_mtp_tp2_sharded_parity_real_weights(mtp_bundle) -> None:
     gather_slots: list[torch.Tensor | None] = [None, None]
 
     def make_all_reduce(rank: int):
-        def _ar(tensor: torch.Tensor, *, out: torch.Tensor | None = None) -> torch.Tensor:
+        def _ar(tensor: torch.Tensor) -> torch.Tensor:
             reduce_slots[rank] = tensor
             barrier.wait()
             # Synchronize streams across threads on the same GPU before summing.
@@ -629,11 +629,10 @@ def test_mtp_tp2_sharded_parity_real_weights(mtp_bundle) -> None:
             barrier.wait()
             total = (reduce_slots[0].float() + reduce_slots[1].float()).to(tensor.dtype)
             barrier.wait()
-            dst = tensor if out is None else out
-            dst.copy_(total)
+            tensor.copy_(total)
             torch.cuda.synchronize(device)
             barrier.wait()
-            return dst
+            return tensor
 
         return _ar
 
@@ -670,9 +669,6 @@ def test_mtp_tp2_sharded_parity_real_weights(mtp_bundle) -> None:
         )
         for r in (0, 1)
     ]
-    for r in (0, 1):
-        assert mtps_tp2[r]._decode._use_disjoint_reduce is True
-        assert mtps_tp2[r]._prefill._use_disjoint_reduce is True
 
     try:
         def _run_rank(r: int):
@@ -1410,109 +1406,114 @@ def test_mtp_compact_absorb_lane_and_out_of_range_slot_guard(mtp_bundle) -> None
         assert torch.equal(pool_compact.index_k_cache, before_idx)
 
 
-@torch.no_grad()
-def test_mtp_rightsized_decode_and_absorb_lanes_real_weights(mtp_bundle) -> None:
-    """Verify per-capacity decode/absorb lanes, shared absorb buffers, and prefill_cache_only parity."""
+@pytest.mark.parametrize("fmt", ["nvfp4", "mxfp8"])
+def test_mtp_quantized_draft_head_nvfp4_and_mxfp8_real_weights(mtp_bundle, fmt: str) -> None:
+    """Quantized NVFP4/MXFP8 draft heads preserve MTP proposal quality, budget bytes, and graph replay."""
+    from hyperflare_recipes.components.vocabulary import WidenedQuantizedProjection
+    from hyperflare_recipes.recipes.mistral5.recipe import _draft_head_bytes
+    from hyperflare_recipes.recipes.mistral5.weights import _quantize_draft_head
+    from ignition.preparation.persistent import allocated_tensor_bytes
+
     device = mtp_bundle["device"]
     cfg = mtp_bundle["config"]
     mtp_weights = mtp_bundle["mtp_weights"]
-    embedding = mtp_bundle["tok_embeddings"]
+    tok_embeddings = mtp_bundle["tok_embeddings"]
     lm_head = mtp_bundle["lm_head"]
-    mtp_ref: PreparedMistral5MTP = mtp_bundle["mtp"]
-    pool_ref: MTPPool = mtp_bundle["pool"]
+    lm_head_ref_copy = lm_head.clone()
 
-    pool_rs = MTPPool.allocate(16, device, head_dim=cfg.head_dim)
+    torch.cuda.synchronize(device)
+    before_bytes = allocated_tensor_bytes(device)
+    draft_head = _quantize_draft_head(lm_head, fmt)
+    torch.cuda.synchronize(device)
+    after_bytes = allocated_tensor_bytes(device)
+    assert draft_head is not None
+    if fmt == "nvfp4":
+        logical_bytes = draft_head.values.nbytes + draft_head.scale_mma.nbytes + draft_head.global_scale.nbytes
+    else:
+        logical_bytes = (
+            draft_head.weight.values.nbytes
+            + draft_head.weight.scale_rows.nbytes
+            + draft_head.weight.scale_mma.nbytes
+        )
+    assert logical_bytes == _draft_head_bytes(fmt, 1)
+    assert _draft_head_bytes(fmt, 1) <= after_bytes - before_bytes <= _draft_head_bytes(fmt, 1) + 4096
+
+    pool_ref = MTPPool.allocate(4, device)
+    pool_q = MTPPool.allocate(4, device)
     with PreparedMistral5MTP(
         cfg,
         mtp_weights,
-        embedding,
+        tok_embeddings,
         lm_head,
-        pool_rs,
+        pool_ref,
         max_batch_size=4,
         max_prefill_tokens=128,
-        decode_batch_capacities=(1, 2, 4),
-        absorb_capacities=(4, 16, 64, 128),
-        prefill_cache_only=True,
-        max_pages_per_seq=16,
-        name="m5.mtp.rightsized",
-    ) as mtp_rs:
-        assert mtp_rs.decode_capacities == (1, 2, 4)
-        assert mtp_rs.absorb_capacities == (4, 16, 64, 128)
-        assert mtp_rs.decode_lane(1).rows == 1
-        assert mtp_rs.decode_lane(2).rows == 2
-        assert mtp_rs.decode_lane(3).rows == 4
-        assert mtp_rs.absorb_lane(4).rows == 4
-        assert mtp_rs.absorb_lane(8).rows == 16
-        assert mtp_rs.absorb_lane(64).rows == 64
+        max_absorb_tokens=16,
+        max_pages_per_seq=4,
+        prefill_compute_logits=False,
+        name=f"m5.mtp.bf16.{fmt}",
+    ) as mtp_ref, PreparedMistral5MTP(
+        cfg,
+        mtp_weights,
+        tok_embeddings,
+        draft_head,
+        pool_q,
+        max_batch_size=4,
+        max_prefill_tokens=128,
+        max_absorb_tokens=16,
+        max_pages_per_seq=4,
+        prefill_compute_logits=False,
+        name=f"m5.mtp.{fmt}",
+    ) as mtp_q:
+        assert isinstance(mtp_q._decode.lm_head_proj, WidenedQuantizedProjection)
+        assert mtp_q._decode.logits_rounded is not None
+        assert any(t is mtp_q._decode.logits_rounded for t in mtp_q.disposable_tensors())
 
-        # Smaller absorb lanes share offset-zero backing storage with the prefill cache-write lane.
-        base_ptr = mtp_rs._prefill.input_hidden.data_ptr()
-        for cap in (4, 16, 64):
-            assert mtp_rs.absorb_lane(cap).input_hidden.data_ptr() == base_ptr
-
-        # disposable_tensors excludes persistent request_ids across all decode lanes.
-        disposable_ids = {id(t) for t in mtp_rs.disposable_tensors()}
-        for cap in (1, 2, 4):
-            assert id(mtp_rs.decode_lane(cap).metadata.request_ids) not in disposable_ids
-
-        # prefill(cache_only=False) fails closed when prefill_cache_only=True.
-        with pytest.raises(RuntimeError):
-            mtp_rs.prefill(
-                torch.tensor([1, 2, 3, 4], dtype=torch.int64, device=device),
-                _synthetic_target_hidden(embedding, torch.tensor([1, 2, 3, 4], dtype=torch.int64, device=device), seed=1),
-                page_table=torch.tensor([0, 1], dtype=torch.int32, device=device),
-                cache_only=False,
-            )
-
-        # Verify cache-only absorption + B=1 depth-3 rollout parity against the single-lane reference MTP.
         prefix_len = 12
         prompt_tokens = torch.tensor(
             [1, 300, 900, 1200, 4500, 7800, 11000, 15000, 22000, 33000, 44000, 55000, 66000],
             dtype=torch.int64,
             device=device,
         )
-        prompt_hiddens = _synthetic_target_hidden(embedding, prompt_tokens, seed=202611)
+        prompt_hiddens = _synthetic_target_hidden(tok_embeddings, prompt_tokens, seed=202612)
         page_table = torch.tensor([[0, 1, 2, 3]], dtype=torch.int32, device=device)
 
-        pool_ref.zero_()
-        pool_rs.zero_()
         mtp_ref.absorb(prompt_tokens[1:prefix_len], prompt_hiddens[: prefix_len - 1], page_table=page_table[0])
-        mtp_rs.absorb(prompt_tokens[1:prefix_len], prompt_hiddens[: prefix_len - 1], page_table=page_table[0])
-        torch.cuda.synchronize(device)
-
-        pre_key_cos = F.cosine_similarity(
-            pool_rs.key_cache[:4].float().flatten(), pool_ref.key_cache[:4].float().flatten(), dim=0
-        ).item()
-        pre_val_cos = F.cosine_similarity(
-            pool_rs.value_cache[:4].float().flatten(), pool_ref.value_cache[:4].float().flatten(), dim=0
-        ).item()
-        assert pre_key_cos > 0.99999 and pre_val_cos > 0.99999, (
-            f"Absorbed KV cache diverged before rollout: k={pre_key_cos}, v={pre_val_cos}"
-        )
+        mtp_q.absorb(prompt_tokens[1:prefix_len], prompt_hiddens[: prefix_len - 1], page_table=page_table[0])
 
         step0_tok = prompt_tokens[prefix_len : prefix_len + 1]
         step0_hid = prompt_hiddens[prefix_len - 1 : prefix_len]
         start_pos = torch.tensor([prefix_len - 1], dtype=torch.int64, device=device)
+        meta = MTPMetadata.for_decode_batch(start_pos, page_table)
 
-        out_ref = mtp_ref.rollout(step0_tok, step0_hid, positions=start_pos, page_table=page_table, depth=3)
-        out_rs = mtp_rs.rollout(step0_tok, step0_hid, positions=start_pos, page_table=page_table, depth=3)
+        h_ref, logits_ref, tok_ref = mtp_ref.step(step0_tok, step0_hid, meta)
+        h_q, logits_q, tok_q = mtp_q.step(step0_tok, step0_hid, meta)
         torch.cuda.synchronize(device)
 
-        assert torch.equal(out_rs.draft_tokens, out_ref.draft_tokens)
-        key_cos = F.cosine_similarity(
-            pool_rs.key_cache[:4].float().flatten(), pool_ref.key_cache[:4].float().flatten(), dim=0
-        ).item()
-        val_cos = F.cosine_similarity(
-            pool_rs.value_cache[:4].float().flatten(), pool_ref.value_cache[:4].float().flatten(), dim=0
-        ).item()
-        assert key_cos > 0.9998 and val_cos > 0.9998, f"Post-rollout KV cache diverged: k={key_cos}, v={val_cos}"
-        step_floors = (0.9999, 0.9985, 0.9965)
-        for step, floor in enumerate(step_floors):
-            step_cos = F.cosine_similarity(
-                out_rs.hidden_states[0, step].float(), out_ref.hidden_states[0, step].float(), dim=0
-            ).item()
-            assert step_cos > floor, f"Right-sized B=1 rollout step {step} diverged: cos={step_cos} <= {floor}"
-        cos = F.cosine_similarity(
-            out_rs.hidden_states.float().flatten(), out_ref.hidden_states.float().flatten(), dim=0
-        ).item()
-        assert cos > 0.995, f"Right-sized B=1 rollout diverged from padded B=4 lane: cos={cos}"
+        assert logits_ref is not None and logits_q is not None
+        assert logits_q.dtype == torch.float32
+        assert logits_q.shape == logits_ref.shape
+        h_cos = F.cosine_similarity(h_q.float().flatten(), h_ref.float().flatten(), dim=0).item()
+        assert h_cos > 0.999, f"{fmt} pre-head hidden cosine {h_cos:.5f} <= 0.999"
+        # Compare quantized draft head directly against exact BF16 lm_head on the same hidden state,
+        # isolating head quantization accuracy from independent MXFP8 session ULP noise.
+        exact_logits_on_hq = torch.matmul(h_q.float(), lm_head.float().T)
+        head_cos = F.cosine_similarity(logits_q.flatten(), exact_logits_on_hq.flatten(), dim=0).item()
+        min_cos = 0.992 if fmt == "nvfp4" else 0.999
+        assert head_cos > min_cos, f"{fmt} draft head logit cosine {head_cos:.5f} <= {min_cos}"
+        top10_ref = torch.topk(exact_logits_on_hq[0], k=10).indices.tolist()
+        assert int(tok_q[0].item()) in top10_ref, (
+            f"{fmt} argmax {int(tok_q[0].item())} not in BF16 top-10 {top10_ref} (BF16 top1={int(tok_ref[0].item())})"
+        )
+
+        # Verify CUDA graph capture & replay of depth-3 rollout with quantized draft head.
+        mtp_q.rollout(step0_tok, step0_hid, positions=start_pos, page_table=page_table, depth=3)
+        torch.cuda.synchronize(device)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            out_graph = mtp_q.rollout(step0_tok, step0_hid, positions=start_pos, page_table=page_table, depth=3)
+        graph.replay()
+        torch.cuda.synchronize(device)
+        assert out_graph.draft_tokens.shape == (1, 3)
+        # Target BF16 lm_head must remain completely unmodified.
+        assert torch.equal(lm_head, lm_head_ref_copy)
