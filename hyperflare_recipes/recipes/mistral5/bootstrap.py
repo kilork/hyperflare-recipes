@@ -38,7 +38,7 @@ from hyperflare_recipes.components.speculation import (
     SpeculativeRngState,
 )
 from hyperflare_recipes.components.token_state import PreparedTokenState
-from hyperflare_recipes.components.weights import transient_storage_context
+from hyperflare_recipes.components.weights import DirectWeightLoader, transient_storage_context
 from ignition.components.capacity import (
     batch_capacities,
     image_capacity,
@@ -80,12 +80,13 @@ from .recipe import RECIPE, Mistral5Parameters
 from .speculative_state import ConvSpeculativeState
 from .tokenizer import convert_with_config
 from .vision import (
+    VISION_WEIGHT_PREFIXES,
     PixtralVisionSpec,
+    PixtralVisionWeights,
     PreparedPixtralVisionEncoder,
     VisionMetadata,
     VisionScratch,
     build_pixtral_rotary_cache,
-    load_vision_weights,
 )
 from .vision_state import FEATURES, HIDDEN, PATCH_CAPACITIES, PreparedVisionGeneration, VisionInputs
 from .weights import Mistral5Weights, inspect_mistral5_checkpoint, validate_checkpoint_inventory
@@ -107,9 +108,17 @@ def _sample_rows(config: PreparationConfig, slots: int) -> int:
     return max(slots, max((b * w for b, w in config.speculative_shapes), default=slots))
 
 
-def _max_absorb_tokens(config: PreparationConfig, slots: int) -> int:
-    """Return max accepted tokens absorbed by MTP in one speculative decode round."""
-    return max((b * w for b, w in config.speculative_shapes if w > 1), default=slots)
+def _decode_batch_capacities(config: PreparationConfig, slots: int) -> tuple[int, ...]:
+    """Return sorted distinct batch sizes that run MTP draft proposals."""
+    batches = sorted({b for b, w in config.speculative_shapes if w > 1})
+    return tuple(batches) if batches else (slots,)
+
+
+def _absorb_capacities(config: PreparationConfig, slots: int) -> tuple[int, ...]:
+    """Return sorted distinct token counts absorbed by MTP across prefill and speculative graphs."""
+    caps = set(config.prefill_capacities)
+    caps.update(b * w for b, w in config.speculative_shapes)
+    return tuple(sorted(caps)) if caps else (slots,)
 
 
 @dataclass(frozen=True)
@@ -709,17 +718,19 @@ class _PreparedMTPPrefill:
 
 
 class _MTPCollectives:
-    """Dispatch MTP all-reduce calls across 3072-wide residual and 768-wide latent tensors."""
+    """Dispatch MTP all-reduce and vocabulary all-gather calls per prepared graph row capacity."""
 
     def __init__(
         self,
         *,
-        row_counts: tuple[int, ...],
-        vocab_rows: int,
+        dim_row_counts: tuple[int, ...],
+        latent_row_counts: tuple[int, ...],
+        vocab_row_counts: tuple[int, ...],
         dim: int,
         latent_dim: int,
         vocab_size: int,
         local_vocab: int,
+        logits_dtype: torch.dtype,
         device: torch.device,
         runtime,
         vocabulary_runtime,
@@ -731,61 +742,74 @@ class _MTPCollectives:
         self._latent_dim = latent_dim
         self._dim_ar: dict[int, PreparedAllReduce] = {}
         self._latent_ar: dict[int, PreparedAllReduce] = {}
-        self._vocab_ag: PreparedAllGather | None = None
+        self._vocab_ag: dict[int, PreparedAllGather] = {}
         if runtime is not None and getattr(runtime, "world_size", 1) > 1:
-            for rows in sorted(set(row_counts)):
-                src_d = torch.zeros((rows, dim), dtype=torch.bfloat16, device=device)
-                ar_d = PreparedAllReduce(
-                    src_d,
-                    torch.empty_like(src_d),
-                    runtime=runtime,
-                    coordinator=coordinator,
-                    session=session,
-                    name=f"{name}.ar_dim_{rows}",
-                )
-                ar_d.functional(session=session)
-                self._dim_ar[rows] = ar_d
+            dim_rows = tuple(sorted(set(dim_row_counts)))
+            if dim_rows:
+                dim_src = torch.zeros((dim_rows[-1], dim), dtype=torch.bfloat16, device=device)
+                dim_dst = torch.empty_like(dim_src)
+                for rows in dim_rows:
+                    ar_d = PreparedAllReduce(
+                        dim_src[:rows],
+                        dim_dst[:rows],
+                        runtime=runtime,
+                        coordinator=coordinator,
+                        session=session,
+                        name=f"{name}.ar_dim_{rows}",
+                    )
+                    ar_d.functional(session=session)
+                    self._dim_ar[rows] = ar_d
 
-                src_l = torch.zeros((rows, latent_dim), dtype=torch.bfloat16, device=device)
-                ar_l = PreparedAllReduce(
-                    src_l,
-                    torch.empty_like(src_l),
-                    runtime=runtime,
-                    coordinator=coordinator,
-                    session=session,
-                    name=f"{name}.ar_latent_{rows}",
-                )
-                ar_l.functional(session=session)
-                self._latent_ar[rows] = ar_l
+            latent_rows = tuple(sorted(set(latent_row_counts)))
+            if latent_rows:
+                lat_src = torch.zeros((latent_rows[-1], latent_dim), dtype=torch.bfloat16, device=device)
+                lat_dst = torch.empty_like(lat_src)
+                for rows in latent_rows:
+                    ar_l = PreparedAllReduce(
+                        lat_src[:rows],
+                        lat_dst[:rows],
+                        runtime=runtime,
+                        coordinator=coordinator,
+                        session=session,
+                        name=f"{name}.ar_latent_{rows}",
+                    )
+                    ar_l.functional(session=session)
+                    self._latent_ar[rows] = ar_l
 
-            local_logits = torch.zeros((vocab_rows, local_vocab), dtype=torch.float32, device=device)
-            full_logits = torch.zeros((vocab_rows, vocab_size), dtype=torch.float32, device=device)
-            ag = PreparedAllGather(
-                local_logits,
-                full_logits,
-                runtime=vocabulary_runtime,
-                coordinator=coordinator,
-                session=session,
-                name=f"{name}.vocab_ag",
-            )
-            ag.functional(session=session)
-            self._vocab_ag = ag
+            vocab_rows = tuple(sorted(set(vocab_row_counts)))
+            if vocab_rows:
+                local_logits = torch.zeros((vocab_rows[-1], local_vocab), dtype=logits_dtype, device=device)
+                full_logits = torch.zeros((vocab_rows[-1], vocab_size), dtype=logits_dtype, device=device)
+                for rows in vocab_rows:
+                    ag = PreparedAllGather(
+                        local_logits[:rows],
+                        full_logits[:rows],
+                        runtime=vocabulary_runtime,
+                        coordinator=coordinator,
+                        session=session,
+                        name=f"{name}.vocab_ag_{rows}",
+                    )
+                    ag.functional(session=session)
+                    self._vocab_ag[rows] = ag
 
-    def all_reduce(self, tensor: torch.Tensor) -> torch.Tensor:
+    def all_reduce(self, tensor: torch.Tensor, *, out: torch.Tensor | None = None) -> torch.Tensor:
         rows, cols = int(tensor.shape[0]), int(tensor.shape[1])
         table = self._dim_ar if cols == self._dim else self._latent_ar
         op = table.get(rows)
         if op is None:
             raise KeyError(f"no prepared MTP all-reduce for shape {(rows, cols)}")
-        out = op(tensor)
-        tensor.copy_(out)
+        if out is not None:
+            return op(tensor, out)
+        reduced = op(tensor)
+        tensor.copy_(reduced)
         return tensor
 
     def vocab_all_gather(self, local_logits: torch.Tensor, out: torch.Tensor) -> torch.Tensor:
-        assert self._vocab_ag is not None
-        gathered = self._vocab_ag(local_logits)
-        out.copy_(gathered)
-        return out
+        rows = int(local_logits.shape[0])
+        op = self._vocab_ag.get(rows)
+        if op is None:
+            raise KeyError(f"no prepared MTP vocab all-gather for {rows} rows")
+        return op(local_logits, out)
 
 
 class _SpeculativeContext:
@@ -807,8 +831,8 @@ class _SpeculativeContext:
         vocabulary_runtime,
         coordinator,
         max_prefill_tokens: int,
-        max_absorb_tokens: int,
-        max_batch_size: int,
+        decode_batch_capacities: tuple[int, ...],
+        absorb_capacities: tuple[int, ...],
         max_draft_tokens: int,
         stream_overlap: bool,
     ) -> None:
@@ -826,6 +850,7 @@ class _SpeculativeContext:
         self.runtime = runtime
         self.vocabulary_runtime = vocabulary_runtime
         self.coordinator = coordinator
+        self.max_width = int(max_draft_tokens) + 1
         self.stream_overlap = stream_overlap
         self.collectives = dict(
             runtime=runtime,
@@ -844,14 +869,20 @@ class _SpeculativeContext:
             mtp_view.value_cache,
             mtp_view.index_k_cache,
         )
+        decode_caps = tuple(sorted(set(decode_batch_capacities)))
+        absorb_caps = tuple(sorted(set(absorb_capacities)))
+        max_decode_batch = decode_caps[-1]
+        logits_dtype = torch.float32 if weights.config.unemb_logits_in_fp32 else torch.bfloat16
         self.mtp_collectives = (
             _MTPCollectives(
-                row_counts=(max_batch_size, max_absorb_tokens, max_prefill_tokens),
-                vocab_rows=max_batch_size,
+                dim_row_counts=tuple(sorted({*decode_caps, *absorb_caps, max_prefill_tokens})),
+                latent_row_counts=decode_caps,
+                vocab_row_counts=decode_caps,
                 dim=weights.config.dim,
                 latent_dim=weights.config.moe.expert_latent_dim,
                 vocab_size=weights.config.vocab_size,
                 local_vocab=weights.config.local_vocab_size(weights.shard),
+                logits_dtype=logits_dtype,
                 device=device,
                 runtime=runtime,
                 vocabulary_runtime=vocabulary_runtime,
@@ -869,9 +900,11 @@ class _SpeculativeContext:
             weights.embedding,
             weights.lm_head,
             self.mtp_pool,
-            max_batch_size=max_batch_size,
+            max_batch_size=max_decode_batch,
             max_prefill_tokens=max_prefill_tokens,
-            max_absorb_tokens=max_absorb_tokens,
+            decode_batch_capacities=decode_caps,
+            absorb_capacities=absorb_caps,
+            prefill_cache_only=True,
             max_pages_per_seq=blocks,
             default_depth=max(1, max_draft_tokens),
             shard=weights.shard,
@@ -896,7 +929,7 @@ class _SpeculativeContext:
             max_seqs=batch,
             conv_dim=conv_dim,
             device=self.pool.backing.device,
-            max_width=max(max_width, 4),
+            max_width=max(max_width, self.max_width),
             null_state_index=0,
             allocate_verify_inputs=False,
         )
@@ -1081,10 +1114,10 @@ class _PreparedSpeculativeRound:
         page_tables: torch.Tensor,
         active_mask: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Run one MTP decode step on ``ctx.mtp._decode`` without host syncs."""
+        """Run one MTP decode step on the lane sized to ``self.batch`` without host syncs."""
         mtp = self.ctx.mtp
-        d = mtp._decode
         b = self.batch
+        d = mtp.decode_lane(b)
         src_pages = int(page_tables.shape[1])
         meta = MTPMetadata.for_decode_batch(positions, page_tables, active_mask=active_mask)
 
@@ -1094,7 +1127,9 @@ class _PreparedSpeculativeRound:
         d.metadata.slot_mapping[:b].copy_(meta.slot_mapping)
         d.metadata.cache_lengths[:b].copy_(meta.cache_lengths)
         d.metadata.page_table[:b, :src_pages].copy_(meta.page_table)
-        if b < mtp.max_batch_size:
+        if src_pages < d.max_pages:
+            d.metadata.page_table[:b, src_pages:].fill_(-1)
+        if b < d.rows:
             d.token_ids[b:].zero_()
             d.input_hidden[b:].zero_()
             d.metadata.positions[b:].fill_(-1)
@@ -1105,8 +1140,7 @@ class _PreparedSpeculativeRound:
         d.run_full(compute_logits=True)
         assert d.logits is not None
         if mtp.vocab_all_gather is not None:
-            assert mtp._full_logits is not None
-            full_logits = mtp.vocab_all_gather(d.logits, mtp._full_logits)
+            full_logits = mtp.vocab_all_gather(d.logits, mtp.full_logits_buffer(d.rows))
         else:
             full_logits = d.logits
         return d.output_hidden[:b].clone(), full_logits[:b]
@@ -1417,7 +1451,7 @@ def prepare_rank(
         manifest=manifest,
         group=group,
         s_active_decode=64,
-        s_active_prefill=64,
+        s_active_prefill=128,
         is_sigmoid_router=True,
         k_dma=2,
         k_nvme=4,
@@ -1436,11 +1470,17 @@ def prepare_rank(
                 tiered_packer=tiered.packer,
                 progress=progress,
             )
-            vision_weights = (
-                None
-                if config.language_model_only
-                else load_vision_weights(snapshot, device, spec=PixtralVisionSpec.from_config(snapshot / "params.json"))
-            )
+            if config.language_model_only:
+                vision_weights = None
+            else:
+                vision_spec = PixtralVisionSpec.from_config(snapshot / "params.json")
+                with DirectWeightLoader(
+                    manifest,
+                    device,
+                    prefixes=VISION_WEIGHT_PREFIXES,
+                    progress=progress,
+                ) as vision_loader:
+                    vision_weights = PixtralVisionWeights.load(vision_loader, spec=vision_spec)
         tiered.bind_weights(weights, device=device, core_storage=core_storage)
         torch.cuda.empty_cache()
         return _prepare_rank_body(
@@ -1566,7 +1606,6 @@ def _prepare_rank_body(
         ipc = None if core_storage is None else core_storage.peer_storage
         collective = vocabulary_collective = None
         sample_rows = _sample_rows(config, slots)
-        max_absorb_tokens = _max_absorb_tokens(config, slots)
         max_tokens = max(config.prefill_chunk_size, sample_rows)
         if coordinator is not None and coordinator.spans_hosts:
             gather_bytes = sample_rows * (VOCABULARY // shard.world_size) * 4
@@ -1682,8 +1721,8 @@ def _prepare_rank_body(
                 vocabulary_runtime=vocabulary_collective,
                 coordinator=coordinator,
                 max_prefill_tokens=max(config.prefill_chunk_size, sample_rows),
-                max_absorb_tokens=max_absorb_tokens,
-                max_batch_size=slots,
+                decode_batch_capacities=_decode_batch_capacities(config, slots),
+                absorb_capacities=_absorb_capacities(config, slots),
                 max_draft_tokens=config.max_draft_tokens,
                 stream_overlap=config.stream_overlap,
             )

@@ -20,12 +20,17 @@ from b12x.preparation import (
     compile_only_launches,
     custom_plan,
     make_fixed_contract,
+    program_cache,
 )
 
 from hyperflare_recipes.components.collectives import PreparedAllReduce
 from hyperflare_recipes.components.indexer import PreparedSparseIndexer
 from hyperflare_recipes.components.linear import QuantizedProjection, UnquantizedProjection
-from hyperflare_recipes.components.selected_attention import PreparedSelectedAttention
+from hyperflare_recipes.components.selected_attention import (
+    PreparedSelectedAttention,
+    metadata_tensor,
+    tensor_facts,
+)
 from ignition.preparation.scratch import ScratchArena
 from ignition.preparation.tensor_metadata import record_numeric_tensor
 from ignition.preparation.triton import launch_triton, prepare_triton
@@ -40,31 +45,9 @@ _DSA_AMAX_FLOOR = 1e-10
 
 @dataclass(frozen=True)
 class _FP8KVWriteQuery:
-    """Stride and dtype signature retaining b12x's public FP8 block-128 KV writer."""
+    """Normalized operand facts retaining b12x's public FP8 block-128 KV writer."""
 
-    kv_heads: int
-    head_dim: int
-    key_dtype: str
-    slots_dtype: str
-    key_tok_stride: int
-    key_head_stride: int
-    value_tok_stride: int
-    value_head_stride: int
-    kc_page_stride: int
-    kc_tok_stride: int
-    kc_head_stride: int
-    vc_page_stride: int
-    vc_tok_stride: int
-    vc_head_stride: int
-    ks_page_stride: int
-    ks_tok_stride: int
-    ks_head_stride: int
-    vs_page_stride: int
-    vs_tok_stride: int
-    vs_head_stride: int
-    tokens: int
-    pages: int
-    page_size: int
+    operands: tuple
 
 
 _FP8_KV_WRITE_CONTRACT = make_fixed_contract(
@@ -76,65 +59,82 @@ _FP8_KV_WRITE_CONTRACT = make_fixed_contract(
 
 class _FP8KVWriteState:
     def __init__(self, programs) -> None:
-        self.__b12x_programs__ = tuple(programs)
+        self.__b12x_programs__ = tuple(sorted(programs, key=lambda p: (p.dialect, p.key)))
 
 
-def _meta_fp8_kv_tensors(query: _FP8KVWriteQuery) -> tuple[torch.Tensor, ...]:
-    """Build metadata tensors matching one FP8 block-128 KV writer query for compilation."""
-    def _dtype(name: str) -> torch.dtype:
-        return getattr(torch, name.removeprefix("torch."))
-
-    key_dtype = _dtype(query.key_dtype)
-    slots_dtype = _dtype(query.slots_dtype)
-    kv_heads, head_dim, tokens = query.kv_heads, query.head_dim, query.tokens
-    pages, page_size = query.pages, query.page_size
-    key = torch.empty_strided(
-        (tokens, kv_heads, head_dim),
-        (query.key_tok_stride, query.key_head_stride, 1),
-        dtype=key_dtype,
-        device="meta",
-    )
-    value = torch.empty_strided(
-        (tokens, kv_heads, head_dim),
-        (query.value_tok_stride, query.value_head_stride, 1),
-        dtype=key_dtype,
-        device="meta",
-    )
-    key_cache = torch.empty_strided(
-        (pages, page_size, kv_heads, head_dim),
-        (query.kc_page_stride, query.kc_tok_stride, query.kc_head_stride, 1),
-        dtype=torch.float8_e4m3fn,
-        device="meta",
-    )
-    value_cache = torch.empty_strided(
-        (pages, page_size, kv_heads, head_dim),
-        (query.vc_page_stride, query.vc_tok_stride, query.vc_head_stride, 1),
-        dtype=torch.float8_e4m3fn,
-        device="meta",
-    )
-    scale_shape = (pages, page_size, kv_heads, head_dim // 128)
-    key_scales = torch.empty_strided(
-        scale_shape,
-        (query.ks_page_stride, query.ks_tok_stride, query.ks_head_stride, 1),
-        dtype=torch.float32,
-        device="meta",
-    )
-    value_scales = torch.empty_strided(
-        scale_shape,
-        (query.vs_page_stride, query.vs_tok_stride, query.vs_head_stride, 1),
-        dtype=torch.float32,
-        device="meta",
-    )
-    slots = torch.empty((tokens,), dtype=slots_dtype, device="meta")
-    return key, value, key_cache, value_cache, key_scales, value_scales, slots
+def _unit_leading_facts(tensor: torch.Tensor):
+    shape, stride, dtype = tensor_facts(tensor)
+    return (1, *shape[1:]), stride, dtype
 
 
-def _compile_fp8_kv_write(query: _FP8KVWriteQuery, ordinal: int) -> _FP8KVWriteState:
-    """Compile the b12x FP8 block-128 KV writer for one query without a GPU launch."""
-    key, value, key_cache, value_cache, key_scales, value_scales, slots = _meta_fp8_kv_tensors(query)
+@program_cache(scope="preparation")
+def compile_fp8_block128_kv_write(operands: tuple, ordinal: int) -> _FP8KVWriteState:
+    """Compile b12x's public FP8 block-128 KV writer from metadata tensors."""
+    tensors = tuple(metadata_tensor(facts) for facts in operands)
     with torch.cuda.device(ordinal), compile_only_launches() as programs:
-        write_fp8_block128_kv(key, value, key_cache, value_cache, key_scales, value_scales, slots)
+        write_fp8_block128_kv(*tensors)
     return _FP8KVWriteState(programs)
+
+
+def _fp8_kv_write_plan(
+    k_view: torch.Tensor,
+    v_view: torch.Tensor,
+    cache: SparseMQACacheView,
+    slots: torch.Tensor,
+    *,
+    device: torch.device,
+):
+    """Build the session-managed plan retaining b12x's public FP8 block-128 KV writer."""
+    assert cache.key_scales is not None and cache.value_scales is not None
+    # Normalize leading token and page counts to 1 so all capacities share one compile job;
+    # token count only sizes the launch grid and total_slots is unspecialized in b12x.
+    fp8_query = _FP8KVWriteQuery(
+        operands=tuple(
+            _unit_leading_facts(t)
+            for t in (
+                k_view,
+                v_view,
+                cache.key_cache,
+                cache.value_cache,
+                cache.key_scales,
+                cache.value_scales,
+                slots,
+            )
+        )
+    )
+
+    def _materialize_fp8_kv(_sel, dev) -> _FP8KVWriteState:
+        state = compile_fp8_block128_kv_write(fp8_query.operands, dev.ordinal)
+        # write_fp8_block128_kv returns None rather than the CompiledKernel carrier, so
+        # load_programs cannot load it directly. A 1-row inactive-slot (-1) call loads the
+        # precompiled Triton module handle into b12x residency before session.freeze()
+        # without compiling or mutating the cache.
+        inactive_slots = torch.full((1,), -1, dtype=slots.dtype, device=device)
+        write_fp8_block128_kv(
+            k_view[:1],
+            v_view[:1],
+            cache.key_cache,
+            cache.value_cache,
+            cache.key_scales,
+            cache.value_scales,
+            inactive_slots,
+        )
+        return state
+
+    return custom_plan(
+        contract=_FP8_KV_WRITE_CONTRACT,
+        query=fp8_query,
+        compile_jobs=lambda _config, dev: (
+            CompileJob.create(
+                "hyperflare_recipes.recipes.mistral5.attention:compile_fp8_block128_kv_write",
+                fp8_query.operands,
+                dev.ordinal,
+            ),
+        ),
+        memory_requirements=lambda _t, _d: MemoryRequirements(),
+        materialize=_materialize_fp8_kv,
+        device=device,
+    )
 
 
 @triton.jit
@@ -826,71 +826,7 @@ class PreparedSparseMQA:
         )
         if cache.fp8_kv_cache:
             # Retain b12x's public FP8 block-128 KV Triton kernel across session.tune() and session.freeze().
-            assert cache.key_scales is not None and cache.value_scales is not None
-            fp8_query = _FP8KVWriteQuery(
-                kv_heads=self.n_kv_heads,
-                head_dim=self.head_dim,
-                key_dtype=str(k_view.dtype),
-                slots_dtype=str(metadata.slots.dtype),
-                key_tok_stride=int(k_view.stride(0)),
-                key_head_stride=int(k_view.stride(1)),
-                value_tok_stride=int(v_view.stride(0)),
-                value_head_stride=int(v_view.stride(1)),
-                kc_page_stride=int(cache.key_cache.stride(0)),
-                kc_tok_stride=int(cache.key_cache.stride(1)),
-                kc_head_stride=int(cache.key_cache.stride(2)),
-                vc_page_stride=int(cache.value_cache.stride(0)),
-                vc_tok_stride=int(cache.value_cache.stride(1)),
-                vc_head_stride=int(cache.value_cache.stride(2)),
-                ks_page_stride=int(cache.key_scales.stride(0)),
-                ks_tok_stride=int(cache.key_scales.stride(1)),
-                ks_head_stride=int(cache.key_scales.stride(2)),
-                vs_page_stride=int(cache.value_scales.stride(0)),
-                vs_tok_stride=int(cache.value_scales.stride(1)),
-                vs_head_stride=int(cache.value_scales.stride(2)),
-                tokens=self.tokens,
-                pages=int(cache.key_cache.shape[0]),
-                page_size=int(cache.key_cache.shape[1]),
-            )
-
-            def _materialize_fp8_kv(_sel, _dev) -> _FP8KVWriteState:
-                inactive_slots = torch.full((self.tokens,), -1, dtype=metadata.slots.dtype, device=self.device)
-                with compile_only_launches() as programs:
-                    write_fp8_block128_kv(
-                        k_view,
-                        v_view,
-                        cache.key_cache,
-                        cache.value_cache,
-                        cache.key_scales,
-                        cache.value_scales,
-                        inactive_slots,
-                    )
-                # Issue one inactive-slot launch so the driver module handle loads before session.freeze().
-                write_fp8_block128_kv(
-                    k_view,
-                    v_view,
-                    cache.key_cache,
-                    cache.value_cache,
-                    cache.key_scales,
-                    cache.value_scales,
-                    inactive_slots,
-                )
-                return _FP8KVWriteState(programs)
-
-            fp8_kv_plan = custom_plan(
-                contract=_FP8_KV_WRITE_CONTRACT,
-                query=fp8_query,
-                compile_jobs=lambda _q, _d: (
-                    CompileJob.create(
-                        "hyperflare_recipes.recipes.mistral5.attention:_compile_fp8_kv_write",
-                        fp8_query,
-                        _d.ordinal,
-                    ),
-                ),
-                memory_requirements=lambda _t, _d: MemoryRequirements(),
-                materialize=_materialize_fp8_kv,
-                device=self.device,
-            )
+            fp8_kv_plan = _fp8_kv_write_plan(k_view, v_view, cache, metadata.slots, device=self.device)
             declare(
                 session,
                 (

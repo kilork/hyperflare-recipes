@@ -634,8 +634,8 @@ def test_state_pool_snapshot_restore_mtp_trailing_pages_and_distinct_tables_cpu(
 
 
 def test_sample_rows_never_undersizes_slots_and_mtp_indexer_table_uses_zero_stride_view_cpu() -> None:
-    """Verify sample_rows >= slots, compact MTP absorb sizing, and 0-stride MTP prefill indexer table."""
-    from hyperflare_recipes.recipes.mistral5.bootstrap import _max_absorb_tokens, _sample_rows
+    """Verify sample_rows >= slots, right-sized MTP absorb capacities, and 0-stride MTP prefill indexer table."""
+    from hyperflare_recipes.recipes.mistral5.bootstrap import _absorb_capacities, _sample_rows
     from hyperflare_recipes.recipes.mistral5.mtp import MTPMetadata
 
     # Force speculative_token_capacity < max_concurrency so max(b * w for w > 1) < slots.
@@ -647,7 +647,7 @@ def test_sample_rows_never_undersizes_slots_and_mtp_indexer_table_uses_zero_stri
     cfg = PreparationConfig(parameters=params)
     slots = cfg.request_capacity
     assert slots == 16
-    assert _max_absorb_tokens(cfg, slots) == 8
+    assert 8 in _absorb_capacities(cfg, slots)
     assert _sample_rows(cfg, slots) == slots
     assert _sample_rows(SimpleNamespace(mtp=True, speculative_shapes=((1, 4), (2, 2))), slots=8) == 8
 
@@ -784,3 +784,352 @@ def test_rank_cleanup_releases_graphs_decoders_session_grammar_and_collectives_c
         "close:collective",
         "close:vocab",
     ]
+
+
+def test_fp8_block128_kv_write_compile_job_declares_program_cpu(monkeypatch) -> None:
+    """Verify _fp8_kv_write_plan declares a pickle-safe, coalesced CompileJob and loads a 1-row inactive slot."""
+    from contextlib import nullcontext
+    import pickle
+    from typing import NamedTuple
+
+    from b12x._lib.compile_plan import record_program
+    from b12x.attention.qsa import _fp8_block128_kv as fp8_kv_mod
+    from b12x.preparation import BackendConfig, plan_compile_jobs
+
+    from hyperflare_recipes.recipes.mistral5 import attention as m5_attention
+    from hyperflare_recipes.recipes.mistral5.pool import Mistral5StatePool
+
+    cfg = _tiny_mistral5_config()
+    pool = Mistral5StatePool.for_model(cfg, slots=2, pages=4, device="cpu", include_mtp=False)
+    cache = pool.sparse_mqa(1)
+    assert cache.fp8_kv_cache and cache.key_scales is not None and cache.value_scales is not None
+
+    q_size = cfg.n_heads * cfg.head_dim
+    kv_size = cfg.n_kv_heads * cfg.head_dim
+    qkv16 = torch.zeros((16, q_size + 2 * kv_size), dtype=torch.bfloat16)
+    k16 = qkv16[:, q_size : q_size + kv_size].view(16, cfg.n_kv_heads, cfg.head_dim)
+    v16 = qkv16[:, q_size + kv_size :].view(16, cfg.n_kv_heads, cfg.head_dim)
+    slots16 = torch.full((16,), -1, dtype=torch.int64)
+
+    qkv64 = torch.zeros((64, q_size + 2 * kv_size), dtype=torch.bfloat16)
+    k64 = qkv64[:, q_size : q_size + kv_size].view(64, cfg.n_kv_heads, cfg.head_dim)
+    v64 = qkv64[:, q_size + kv_size :].view(64, cfg.n_kv_heads, cfg.head_dim)
+    slots64 = torch.full((64,), -1, dtype=torch.int64)
+
+    plan16 = m5_attention._fp8_kv_write_plan(k16, v16, cache, slots16, device=torch.device("cpu"))
+    plan64 = m5_attention._fp8_kv_write_plan(k64, v64, cache, slots64, device=torch.device("cpu"))
+    assert plan16.query == plan64.query
+
+    fake_dev = SimpleNamespace(ordinal=0)
+    jobs = plan_compile_jobs(plan16, BackendConfig(backend="triton"), fake_dev)
+    assert len(jobs) == 1
+    roundtripped = pickle.loads(pickle.dumps(jobs[0], protocol=5))
+    assert roundtripped.factory == "hyperflare_recipes.recipes.mistral5.attention:compile_fp8_block128_kv_write"
+
+    class _FakeProgram(NamedTuple):
+        dialect: str
+        key: str
+        name: str
+
+    captured_calls: list[tuple[tuple[int, int], tuple[object, ...], dict[str, object]]] = []
+    fake_program = _FakeProgram(dialect="triton", key="deadbeef", name="_write_fp8_block128_kv_kernel")
+
+    def _fake_launch_triton(kernel, grid, *args, **kwargs):
+        assert kernel is fp8_kv_mod._write_fp8_block128_kv_kernel
+        captured_calls.append((grid, args, kwargs))
+        record_program(fake_program)
+        return fake_program
+
+    monkeypatch.setattr(torch.cuda, "device", lambda _ord: nullcontext())
+    monkeypatch.setattr(fp8_kv_mod, "launch_triton", _fake_launch_triton)
+    state = roundtripped.invoke()
+    assert state.__b12x_programs__ == (fake_program,)
+    assert len(captured_calls) == 1
+    grid, args, kwargs = captured_calls[0]
+    assert grid == (1, cfg.n_kv_heads)
+    assert kwargs == {"HEAD_DIM": cfg.head_dim, "GROUP": 128, "num_warps": 1}
+    expected_strides = (
+        int(k16.stride(0)),
+        int(k16.stride(1)),
+        int(v16.stride(0)),
+        int(v16.stride(1)),
+        int(cache.key_cache.stride(0)),
+        int(cache.key_cache.stride(1)),
+        int(cache.key_cache.stride(2)),
+        int(cache.value_cache.stride(0)),
+        int(cache.value_cache.stride(1)),
+        int(cache.value_cache.stride(2)),
+        int(cache.key_scales.stride(0)),
+        int(cache.key_scales.stride(1)),
+        int(cache.key_scales.stride(2)),
+        int(cache.value_scales.stride(0)),
+        int(cache.value_scales.stride(1)),
+        int(cache.value_scales.stride(2)),
+    )
+    assert args[7:23] == expected_strides
+    assert int(args[23]) == PAGE_TOKENS
+
+    # Materialize resolves cached program metadata and loads via a 1-row inactive-slot (-1) call.
+    live_calls: list[tuple[torch.Tensor, ...]] = []
+    monkeypatch.setattr(m5_attention, "write_fp8_block128_kv", lambda *a, **kw: live_calls.append(a))
+    mat_state = plan16._materialize(SimpleNamespace(config=BackendConfig(backend="triton")), fake_dev)
+    assert isinstance(mat_state, m5_attention._FP8KVWriteState)
+    # First call is compile_only meta tensor call (no active preparation cache); second is 1-row inactive slot.
+    assert len(live_calls) == 2
+    assert tuple(live_calls[0][0].shape) == (1, cfg.n_kv_heads, cfg.head_dim)
+    assert live_calls[0][0].is_meta
+    assert tuple(live_calls[1][0].shape) == (1, cfg.n_kv_heads, cfg.head_dim)
+    assert tuple(live_calls[1][6].shape) == (1,)
+    assert live_calls[1][6].tolist() == [-1]
+
+
+@pytest.mark.parametrize("max_draft_tokens", [1, 2, 3])
+def test_conv_state_for_batch_matches_max_draft_tokens_cpu(monkeypatch, max_draft_tokens: int) -> None:
+    """_SpeculativeContext.conv_state_for_batch binds _tail_prog for all supported draft depths (1, 2, 3)."""
+    from hyperflare_recipes.recipes.mistral5 import speculative_state as m5_spec
+    from hyperflare_recipes.recipes.mistral5.bootstrap import _SpeculativeContext
+    from hyperflare_recipes.recipes.mistral5.pool import Mistral5StatePool
+
+    cfg = _tiny_mistral5_config()
+    pool = Mistral5StatePool.for_model(
+        cfg,
+        slots=2,
+        pages=2,
+        device="cpu",
+        speculative_tokens=max_draft_tokens,
+        include_mtp=True,
+    )
+    def _fake_prepare_triton(kernel, args, grid, **opts):
+        name = getattr(kernel, "__name__", str(kernel))
+        return SimpleNamespace(compiled=f"compiled:{name}")
+
+    launched: list[tuple[str, dict[str, object]]] = []
+
+    def _fake_launch_triton(kernel, compiled, args, grid, **opts):
+        launched.append((str(compiled), dict(opts)))
+
+    monkeypatch.setattr(m5_spec, "prepare_triton", _fake_prepare_triton)
+    monkeypatch.setattr(m5_spec, "launch_triton", _fake_launch_triton)
+
+    ctx = _SpeculativeContext.__new__(_SpeculativeContext)
+    ctx.weights = SimpleNamespace(config=cfg, shard=TensorParallelShard(0, 1))
+    ctx.pool = pool
+    ctx.max_width = max_draft_tokens + 1
+    ctx.conv_states_by_batch = {}
+    ctx._gdp_conv_views = tuple(state.conv_state for state in pool.gdp_states())
+
+    state = ctx.conv_state_for_batch(batch=2, max_width=2)
+    assert state.max_width == max_draft_tokens + 1
+    assert state._tail_prog == "compiled:_rollback_conv_tail_32l_kernel"
+    assert state._tail_opts["MAX_WIDTH"] == max_draft_tokens + 1
+    assert ctx.conv_state_for_batch(batch=2, max_width=max_draft_tokens + 1) is state
+
+    slots = torch.tensor([1, 0], dtype=torch.int64)
+    accepted = torch.tensor([max_draft_tokens + 1, 0], dtype=torch.int32)
+    num_seqs = torch.tensor([1], dtype=torch.int32)
+    state.rollback_speculative_tail(slots, accepted, num_seqs)
+    assert launched == [("compiled:_rollback_conv_tail_32l_kernel", state._tail_opts)]
+
+
+def test_selected_attention_contract_semantic_version_cpu() -> None:
+    """PreparedSelectedAttention.CONTRACT uses semantic_version 2 after adding block scale query fields."""
+    from hyperflare_recipes.components import selected_attention
+
+    assert selected_attention.CONTRACT.semantic_version == 2
+
+
+def test_mtp_rightsized_lane_capacities_and_buffer_slicing_cpu() -> None:
+    """Verify per-graph MTP decode/absorb capacity selection and offset-zero cache-write buffer slicing."""
+    from hyperflare_recipes.recipes.mistral5.bootstrap import (
+        _MTPCollectives,
+        _absorb_capacities,
+        _decode_batch_capacities,
+    )
+    from hyperflare_recipes.recipes.mistral5.mtp import _MTPCacheWriteBuffers, _accepts_out_keyword
+
+    # Default concurrency=8, prefill_chunk=4096: exact decode and absorb ladders cover every graph.
+    cfg_default = PreparationConfig(parameters=replace(RECIPE.parameters, max_concurrency=8, prefill_chunk=4096))
+    slots_default = cfg_default.request_capacity
+    assert _decode_batch_capacities(cfg_default, slots_default) == (1, 2, 4, 6, 8)
+    assert _absorb_capacities(cfg_default, slots_default) == (
+        1,
+        2,
+        4,
+        6,
+        8,
+        12,
+        16,
+        24,
+        32,
+        256,
+        512,
+        1024,
+        2048,
+        3072,
+        4096,
+    )
+
+    # Constrained speculative token capacity: decode omits batches without w > 1, absorb retains w == 1 batches.
+    cfg_capped = PreparationConfig(
+        parameters=replace(
+            RECIPE.parameters,
+            max_concurrency=16,
+            prefill_chunk=2048,
+            speculation=replace(RECIPE.parameters.speculation, token_capacity=8),
+        )
+    )
+    slots_capped = cfg_capped.request_capacity
+    assert _decode_batch_capacities(cfg_capped, slots_capped) == (1, 2, 4)
+    assert _absorb_capacities(cfg_capped, slots_capped) == (
+        1,
+        2,
+        4,
+        6,
+        8,
+        16,
+        256,
+        512,
+        1024,
+        1536,
+        2048,
+    )
+
+    # _accepts_out_keyword distinguishes disjoint out= callbacks from 1-arg callbacks without out=.
+    assert _accepts_out_keyword(None) is False
+    assert _accepts_out_keyword(lambda t: t) is False
+    assert _accepts_out_keyword(lambda t, *, out=None: out) is True
+    assert _accepts_out_keyword(_MTPCollectives.all_reduce) is True
+
+    # _MTPCacheWriteBuffers.rows preserves offset-zero alignment and aliasing/disjointness.
+    res = torch.zeros((32, 16), dtype=torch.bfloat16)
+    local_res = torch.zeros((32, 16), dtype=torch.bfloat16)
+    bufs_tp2 = _MTPCacheWriteBuffers(
+        token_ids=torch.zeros((32,), dtype=torch.int64),
+        input_hidden=torch.zeros((32, 16), dtype=torch.bfloat16),
+        embedded=torch.zeros((32, 16), dtype=torch.bfloat16),
+        fused_in=torch.zeros((32, 16), dtype=torch.bfloat16),
+        local_residual=local_res,
+        residual=res,
+        normed=torch.zeros((32, 16), dtype=torch.bfloat16),
+        qkv=torch.zeros((32, 24), dtype=torch.bfloat16),
+        kw_idx=torch.zeros((32, 12), dtype=torch.bfloat16),
+        slot_mapping=torch.full((32,), -1, dtype=torch.int64),
+    )
+    sliced = bufs_tp2.rows(4)
+    assert sliced.token_ids.shape == (4,)
+    assert sliced.token_ids.data_ptr() == bufs_tp2.token_ids.data_ptr()
+    assert sliced.local_residual.data_ptr() == local_res.data_ptr()
+    assert sliced.residual.data_ptr() == res.data_ptr()
+    assert sliced.local_residual.data_ptr() != sliced.residual.data_ptr()
+    assert sliced.qkv.is_contiguous() and sliced.qkv.shape == (4, 24)
+
+    bufs_tp1 = replace(bufs_tp2, local_residual=res)
+    sliced_tp1 = bufs_tp1.rows(4)
+    assert sliced_tp1.local_residual is sliced_tp1.residual
+
+    for bad_count in (0, -1, 33, True):
+        with pytest.raises(ValueError):
+            bufs_tp2.rows(bad_count)  # type: ignore[arg-type]
+
+
+def test_mtp_collectives_direct_output_and_lane_dispatch_cpu() -> None:
+    """Verify _MTPCollectives writes directly into caller outputs and PreparedMistral5MTP selects right-sized lanes."""
+    from hyperflare_recipes.recipes.mistral5.bootstrap import _MTPCollectives
+    from hyperflare_recipes.recipes.mistral5.mtp import PreparedMistral5MTP
+
+    ar_calls: list[tuple[int, int, int, int]] = []
+    ag_calls: list[tuple[int, int, int]] = []
+
+    def _make_ar(scale: float):
+        def _op(src: torch.Tensor, dst: torch.Tensor | None = None) -> torch.Tensor:
+            out = torch.empty_like(src) if dst is None else dst
+            out.copy_(src * scale)
+            ar_calls.append((int(src.shape[0]), int(src.shape[1]), src.data_ptr(), out.data_ptr()))
+            return out
+
+        return _op
+
+    def _make_ag(rows: int, vocab: int):
+        def _op(local_logits: torch.Tensor, dst: torch.Tensor) -> torch.Tensor:
+            half = int(local_logits.shape[1])
+            dst[:, :half].copy_(local_logits)
+            dst[:, half:].copy_(local_logits + 1.0)
+            ag_calls.append((rows, local_logits.data_ptr(), dst.data_ptr()))
+            return dst
+
+        return _op
+
+    coll = _MTPCollectives.__new__(_MTPCollectives)
+    coll._dim = 16
+    coll._latent_dim = 8
+    coll._dim_ar = {1: _make_ar(2.0), 4: _make_ar(2.0)}
+    coll._latent_ar = {1: _make_ar(3.0), 4: _make_ar(3.0)}
+    coll._vocab_ag = {1: _make_ag(1, 32), 4: _make_ag(4, 32)}
+
+    # Disjoint out= path writes directly into dst without mutating src or allocating a temporary.
+    src_d = torch.ones((1, 16), dtype=torch.bfloat16)
+    dst_d = torch.zeros((1, 16), dtype=torch.bfloat16)
+    res_d = coll.all_reduce(src_d, out=dst_d)
+    assert res_d is dst_d
+    assert torch.equal(dst_d, torch.full_like(dst_d, 2.0))
+    assert torch.equal(src_d, torch.ones_like(src_d))
+    assert ar_calls[-1] == (1, 16, src_d.data_ptr(), dst_d.data_ptr())
+
+    # Single-argument in-place path mutates and returns src.
+    src_l = torch.ones((4, 8), dtype=torch.bfloat16)
+    res_l = coll.all_reduce(src_l)
+    assert res_l is src_l
+    assert torch.equal(src_l, torch.full_like(src_l, 3.0))
+
+    # vocab_all_gather dispatches by row count directly into caller out buffer.
+    local_1 = torch.full((1, 16), 5.0, dtype=torch.float32)
+    full_1 = torch.zeros((1, 32), dtype=torch.float32)
+    out_1 = coll.vocab_all_gather(local_1, full_1)
+    assert out_1 is full_1
+    assert torch.equal(full_1[:, :16], local_1)
+    assert torch.equal(full_1[:, 16:], local_1 + 1.0)
+    assert ag_calls[-1] == (1, local_1.data_ptr(), full_1.data_ptr())
+
+    # Unprepared shapes fail closed.
+    with pytest.raises(KeyError):
+        coll.all_reduce(torch.zeros((2, 16), dtype=torch.bfloat16))
+    with pytest.raises(KeyError):
+        coll.vocab_all_gather(torch.zeros((2, 16), dtype=torch.float32), torch.zeros((2, 32), dtype=torch.float32))
+
+    # Exercise PreparedMistral5MTP lane selection, full_logits_buffer slicing, and prefill_cache_only guard.
+    mtp = PreparedMistral5MTP.__new__(PreparedMistral5MTP)
+    lane_1 = SimpleNamespace(rows=1)
+    lane_4 = SimpleNamespace(rows=4)
+    abs_4 = SimpleNamespace(rows=4)
+    abs_32 = SimpleNamespace(rows=32)
+    prefill_lane = SimpleNamespace(rows=256)
+    mtp.max_batch_size = 4
+    mtp.max_prefill_tokens = 256
+    mtp._decode_capacities = (1, 4)
+    mtp._decode_lanes = {1: lane_1, 4: lane_4}
+    mtp._absorb_capacities = (4, 32, 256)
+    mtp._absorb_lanes = {4: abs_4, 32: abs_32}
+    mtp._prefill = prefill_lane
+    mtp._full_logits = torch.zeros((4, 32), dtype=torch.float32)
+
+    assert mtp.decode_lane(1) is lane_1
+    assert mtp.decode_lane(2) is lane_4
+    assert mtp.decode_lane(4) is lane_4
+    assert mtp.absorb_lane(1) is abs_4
+    assert mtp.absorb_lane(4) is abs_4
+    assert mtp.absorb_lane(16) is abs_32
+    assert mtp.absorb_lane(256) is prefill_lane
+    buf_1 = mtp.full_logits_buffer(1)
+    assert buf_1.shape == (1, 32) and buf_1.data_ptr() == mtp._full_logits.data_ptr()
+
+    with pytest.raises(ValueError):
+        mtp.decode_lane(5)
+    with pytest.raises(ValueError):
+        mtp.absorb_lane(257)
+    with pytest.raises(RuntimeError):
+        mtp.prefill(
+            torch.zeros((4,), dtype=torch.int64),
+            torch.zeros((4, 16), dtype=torch.bfloat16),
+            page_table=torch.zeros((1,), dtype=torch.int32),
+            cache_only=False,
+        )
