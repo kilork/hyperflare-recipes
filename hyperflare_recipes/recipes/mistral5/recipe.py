@@ -6,7 +6,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from types import MappingProxyType
 
 from ignition.declaration import Checkpoint, RankCosts, RankUsage, Recipe, SamplingDefaults
@@ -17,7 +17,11 @@ from ignition.parameters import (
 )
 from ignition.preparation.bootstrap import common_preparation_kwargs
 
-from hyperflare_recipes.parameters import NativeDenseActivationsParameters, StreamOverlapParameters
+from hyperflare_recipes.parameters import (
+    NativeDenseActivationsParameters,
+    StreamOverlapParameters,
+    TieredMoeOffloadParameters,
+)
 
 # Replicated Pixtral vision tower + patch merger + adapter resident bytes per rank.
 _VISION_BYTES = 3_339_231_232
@@ -35,6 +39,9 @@ _STORED_BYTES = 63_283_851_710
 # Sharded text backbone + MTP bytes; replicated Pixtral vision weights are tracked per rank via RankCosts.vision_bytes.
 _DEVICE_BYTES = 59_944_620_478
 _DRAFT_BYTES = 1_878_470_656
+# Routed-expert weight + scale bytes across the 28 Shortcut Latent MoE blocks:
+# 28 layers * 512 experts * (w1 [4096,384] + s1 [4096,24] + w2 [768,2048] + s2 [768,128]) uint8.
+_OFFLOADED_EXPERT_BYTES = 47_915_728_896
 
 
 def _rank_costs(state_row_bytes: int, page_bytes: int) -> RankCosts:
@@ -65,6 +72,9 @@ class Mistral5Parameters(RecipeParameters):
 
     native_dense_activations: NativeDenseActivationsParameters = NativeDenseActivationsParameters()
     stream_overlap: StreamOverlapParameters = StreamOverlapParameters()
+    tiered_moe_offload: TieredMoeOffloadParameters = TieredMoeOffloadParameters(
+        offloaded_expert_bytes=_OFFLOADED_EXPERT_BYTES,
+    )
 
 
 def prepare(
@@ -84,13 +94,24 @@ def prepare(
         raise ValueError("Mistral 5 preparation requires one, two, or four GPUs")
     if plan.world_size == 1 and ranks is not None:
         raise ValueError("single-rank Mistral 5 preparation does not use a multi-host rendezvous")
+    prep_kwargs = common_preparation_kwargs(
+        plan,
+        compile_forwards=compile_forwards,
+        kernel_cache=kernel_cache,
+        retain_graphs=retain_graphs,
+    )
+    if plan.parameters.tiered_moe_offload.enabled:
+        from hyperflare_recipes.components.tiered_moe_offload import TieredMoeAttachment
+
+        resolved_offload = TieredMoeAttachment.resolve_parameters(
+            plan.parameters.tiered_moe_offload,
+            model_tag="mistral5",
+            hub_cache=plan.hub_cache,
+            world_size=plan.world_size,
+        )
+        prep_kwargs["parameters"] = replace(prep_kwargs["parameters"], tiered_moe_offload=resolved_offload)
     config = PreparationConfig(
-        **common_preparation_kwargs(
-            plan,
-            compile_forwards=compile_forwards,
-            kernel_cache=kernel_cache,
-            retain_graphs=retain_graphs,
-        ),
+        **prep_kwargs,
         devices=tuple(range(plan.world_size)) if ranks is None else (0,) * plan.world_size,
         hosts=None if ranks is None else ranks.hosts,
     )

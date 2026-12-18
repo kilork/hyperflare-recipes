@@ -13,6 +13,7 @@ import triton.language as tl
 from b12x.attention import dsa_indexer
 from b12x.attention.qsa import write_fp8_block128_kv
 from b12x.preparation import (
+    CompileJob,
     MemoryRequirements,
     PreparationSession,
     PreparedCall,
@@ -61,6 +62,9 @@ class _FP8KVWriteQuery:
     vs_page_stride: int
     vs_tok_stride: int
     vs_head_stride: int
+    tokens: int
+    pages: int
+    page_size: int
 
 
 _FP8_KV_WRITE_CONTRACT = make_fixed_contract(
@@ -73,6 +77,64 @@ _FP8_KV_WRITE_CONTRACT = make_fixed_contract(
 class _FP8KVWriteState:
     def __init__(self, programs) -> None:
         self.__b12x_programs__ = tuple(programs)
+
+
+def _meta_fp8_kv_tensors(query: _FP8KVWriteQuery) -> tuple[torch.Tensor, ...]:
+    """Build metadata tensors matching one FP8 block-128 KV writer query for compilation."""
+    def _dtype(name: str) -> torch.dtype:
+        return getattr(torch, name.removeprefix("torch."))
+
+    key_dtype = _dtype(query.key_dtype)
+    slots_dtype = _dtype(query.slots_dtype)
+    kv_heads, head_dim, tokens = query.kv_heads, query.head_dim, query.tokens
+    pages, page_size = query.pages, query.page_size
+    key = torch.empty_strided(
+        (tokens, kv_heads, head_dim),
+        (query.key_tok_stride, query.key_head_stride, 1),
+        dtype=key_dtype,
+        device="meta",
+    )
+    value = torch.empty_strided(
+        (tokens, kv_heads, head_dim),
+        (query.value_tok_stride, query.value_head_stride, 1),
+        dtype=key_dtype,
+        device="meta",
+    )
+    key_cache = torch.empty_strided(
+        (pages, page_size, kv_heads, head_dim),
+        (query.kc_page_stride, query.kc_tok_stride, query.kc_head_stride, 1),
+        dtype=torch.float8_e4m3fn,
+        device="meta",
+    )
+    value_cache = torch.empty_strided(
+        (pages, page_size, kv_heads, head_dim),
+        (query.vc_page_stride, query.vc_tok_stride, query.vc_head_stride, 1),
+        dtype=torch.float8_e4m3fn,
+        device="meta",
+    )
+    scale_shape = (pages, page_size, kv_heads, head_dim // 128)
+    key_scales = torch.empty_strided(
+        scale_shape,
+        (query.ks_page_stride, query.ks_tok_stride, query.ks_head_stride, 1),
+        dtype=torch.float32,
+        device="meta",
+    )
+    value_scales = torch.empty_strided(
+        scale_shape,
+        (query.vs_page_stride, query.vs_tok_stride, query.vs_head_stride, 1),
+        dtype=torch.float32,
+        device="meta",
+    )
+    slots = torch.empty((tokens,), dtype=slots_dtype, device="meta")
+    return key, value, key_cache, value_cache, key_scales, value_scales, slots
+
+
+def _compile_fp8_kv_write(query: _FP8KVWriteQuery, ordinal: int) -> _FP8KVWriteState:
+    """Compile the b12x FP8 block-128 KV writer for one query without a GPU launch."""
+    key, value, key_cache, value_cache, key_scales, value_scales, slots = _meta_fp8_kv_tensors(query)
+    with torch.cuda.device(ordinal), compile_only_launches() as programs:
+        write_fp8_block128_kv(key, value, key_cache, value_cache, key_scales, value_scales, slots)
+    return _FP8KVWriteState(programs)
 
 
 @triton.jit
@@ -786,6 +848,9 @@ class PreparedSparseMQA:
                 vs_page_stride=int(cache.value_scales.stride(0)),
                 vs_tok_stride=int(cache.value_scales.stride(1)),
                 vs_head_stride=int(cache.value_scales.stride(2)),
+                tokens=self.tokens,
+                pages=int(cache.key_cache.shape[0]),
+                page_size=int(cache.key_cache.shape[1]),
             )
 
             def _materialize_fp8_kv(_sel, _dev) -> _FP8KVWriteState:
@@ -815,7 +880,13 @@ class PreparedSparseMQA:
             fp8_kv_plan = custom_plan(
                 contract=_FP8_KV_WRITE_CONTRACT,
                 query=fp8_query,
-                compile_jobs=lambda _q, _d: (),
+                compile_jobs=lambda _q, _d: (
+                    CompileJob.create(
+                        "hyperflare_recipes.recipes.mistral5.attention:_compile_fp8_kv_write",
+                        fp8_query,
+                        _d.ordinal,
+                    ),
+                ),
                 memory_requirements=lambda _t, _d: MemoryRequirements(),
                 materialize=_materialize_fp8_kv,
                 device=self.device,

@@ -234,8 +234,8 @@ class TieredMoeRuntime:
         self.router_weights = tuple(w.contiguous() for w in router_weights)
         use_int8_router = (
             config.predictor_mode in ("learned", "direct")
-            and config.hidden_size >= 64
-            and (config.hidden_size % 32) == 0
+            and config.router_hidden_size >= 64
+            and (config.router_hidden_size % 32) == 0
             and all(w.ndim == 2 and w.dtype == torch.bfloat16 for w in self.router_weights)
         )
         if use_int8_router:
@@ -435,7 +435,7 @@ class TieredMoeRuntime:
                 raw_ckpt,
                 num_layers=L,
                 num_experts=E,
-                hidden_size=config.hidden_size,
+                hidden_size=config.router_hidden_size,
                 require_shadow_recur=(config.predictor_mode == "learned"),
             )
 
@@ -589,8 +589,8 @@ class TieredMoeRuntime:
                     for layer_i in range(L - 1)
                 )
                 use_int8_pred = (
-                    config.hidden_size >= 64
-                    and (config.hidden_size % 16) == 0
+                    config.router_hidden_size >= 64
+                    and (config.router_hidden_size % 16) == 0
                     and d_model >= 64
                     and (d_model % 16) == 0
                     and e_dim >= 64
@@ -1501,6 +1501,7 @@ class TieredMoeAttachment:
         intermediate_size: int,
         top_k: int,
         kernel_cache: Path,
+        router_hidden_size: int = 0,
         hub_cache: Path | str | None = None,
         checkpoint_key: str | None = None,
         manifest: Any = None,
@@ -1550,6 +1551,7 @@ class TieredMoeAttachment:
                 intermediate_size=intermediate_size,
                 top_k=top_k,
                 extents_dir=extents_dir,
+                router_hidden_size=router_hidden_size,
                 predictor_mode="none",
                 predictor_weights_path=None,
                 s_active_decode=s_active_decode,
@@ -1605,6 +1607,7 @@ class TieredMoeAttachment:
             intermediate_size=intermediate_size,
             top_k=top_k,
             extents_dir=extents_dir,
+            router_hidden_size=router_hidden_size,
             predictor_mode=mode,
             predictor_weights_path=weights_path,
             s_active_decode=s_active_decode,
