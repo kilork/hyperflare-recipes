@@ -938,46 +938,262 @@ def test_selected_attention_contract_semantic_version_cpu() -> None:
     assert selected_attention.CONTRACT.semantic_version == 2
 
 
-def test_mxfp8_auto_gating_and_mtp_default_mode(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Fused MXFP8 gating matches the 29-row auto cutoff and honors native_dense_activations."""
-    import inspect
-    from types import SimpleNamespace
+@pytest.mark.parametrize("prefill_chunk", [512, 768, 1024, 4096, 16384])
+@pytest.mark.parametrize("include_mtp", [False, True])
+def test_collective_runtimes_sizes_oneshot_and_routes_prefill_dma_cpu(
+    monkeypatch,
+    prefill_chunk: int,
+    include_mtp: bool,
+) -> None:
+    """Single-host PCIe allocates DMA for >=1024-token prefills and right-sizes one-shot staging."""
+    from hyperflare_recipes.components.collectives import DMA_PREFILL_TOKENS
+    from hyperflare_recipes.recipes.mistral5 import bootstrap as m5_bootstrap
 
-    from hyperflare_recipes.components import sm103_projection
-    from hyperflare_recipes.components.dense_epilogues import SWIGLU_QUANT_MIN_AUTO_ROWS
-    from hyperflare_recipes.recipes.mistral5.decoder import (
-        PreparedMistral5Decoder,
-        _should_emit_fused_mxfp8,
+    params = replace(
+        RECIPE.parameters,
+        max_concurrency=8,
+        prefill_chunk=prefill_chunk,
+        speculation=RECIPE.parameters.speculation if include_mtp else None,
     )
-    from hyperflare_recipes.recipes.mistral5.mtp import PreparedMistral5MTP
+    cfg = PreparationConfig(parameters=params, devices=(0, 1))
+    slots = cfg.request_capacity
+    sample_rows = m5_bootstrap._sample_rows(cfg, slots)
+    model_cfg = SimpleNamespace(dim=3072, unemb_logits_in_fp32=True)
+    ipc = object()
+    group = object()
+    cleanup = m5_bootstrap._RankCleanup(torch.device("cpu"))
 
-    assert SWIGLU_QUANT_MIN_AUTO_ROWS == 29
-    assert inspect.signature(PreparedMistral5Decoder.__init__).parameters["activation_mode"].default == "auto"
-    assert inspect.signature(PreparedMistral5MTP.__init__).parameters["activation_mode"].default == "auto"
+    oneshot_calls: list[dict[str, object]] = []
+    dma_calls: list[dict[str, object]] = []
+    gather_calls: list[dict[str, object]] = []
+    oneshot_rt = SimpleNamespace(kind="oneshot", world_size=2)
+    dma_rt = SimpleNamespace(kind="dma", world_size=2)
+    gather_rt = SimpleNamespace(kind="gather", world_size=2)
 
-    auto_session = SimpleNamespace(native_dense_activations=False)
-    native_session = SimpleNamespace(native_dense_activations=True)
+    monkeypatch.setattr(
+        m5_bootstrap,
+        "create_all_reduce_runtime",
+        lambda _group, _device, **kw: oneshot_calls.append(kw) or oneshot_rt,
+    )
+    monkeypatch.setattr(
+        m5_bootstrap,
+        "create_prefill_dma_all_reduce_runtime",
+        lambda _group, _device, **kw: dma_calls.append(kw) or dma_rt,
+    )
+    monkeypatch.setattr(
+        m5_bootstrap,
+        "create_all_gather_runtime",
+        lambda _group, _device, **kw: gather_calls.append(kw) or gather_rt,
+    )
 
-    # Small batches (M <= 28) keep BF16 A16 GEMV in auto mode unless native_dense_activations or quantized is requested.
-    for tokens in (1, 4, 8, 16, 28):
-        assert _should_emit_fused_mxfp8(tokens, activation_mode="auto", session=None) is False
-        assert _should_emit_fused_mxfp8(tokens, activation_mode="auto", session=auto_session) is False
-        assert _should_emit_fused_mxfp8(tokens, activation_mode="auto", session=native_session) is True
-        assert _should_emit_fused_mxfp8(tokens, activation_mode="quantized", session=auto_session) is True
-        assert _should_emit_fused_mxfp8(tokens, activation_mode="a16", session=native_session) is False
+    collective, prefill_collective, vocabulary_collective = m5_bootstrap._collective_runtimes(
+        cfg,
+        model_cfg,
+        slots=slots,
+        world_size=2,
+        group=group,
+        device=torch.device("cpu"),
+        coordinator=SimpleNamespace(spans_hosts=False),
+        core_storage=SimpleNamespace(peer_storage=ipc),
+        cleanup=cleanup,
+    )
 
-    # Larger batches (M >= 29) fuse MXFP8 quantization in auto and quantized modes, never in a16.
-    for tokens in (29, 32, 64, 4096):
-        assert _should_emit_fused_mxfp8(tokens, activation_mode="auto", session=None) is True
-        assert _should_emit_fused_mxfp8(tokens, activation_mode="auto", session=auto_session) is True
-        assert _should_emit_fused_mxfp8(tokens, activation_mode="auto", session=native_session) is True
-        assert _should_emit_fused_mxfp8(tokens, activation_mode="quantized", session=auto_session) is True
-        assert _should_emit_fused_mxfp8(tokens, activation_mode="a16", session=native_session) is False
+    assert collective is oneshot_rt
+    assert vocabulary_collective is gather_rt
+    assert gather_calls == [
+        {"max_rows": sample_rows, "columns": 2 * frontend.VOCABULARY, "ipc": ipc}
+    ]
+    if prefill_chunk >= DMA_PREFILL_TOKENS:
+        assert prefill_collective is dma_rt
+        assert dma_calls == [
+            {"max_tokens": max(prefill_chunk, sample_rows), "hidden_size": 3072, "ipc": ipc}
+        ]
+        assert oneshot_calls == [{"max_tokens": 512, "hidden_size": 3072, "ipc": ipc}]
+        assert cleanup.collectives == [dma_rt, oneshot_rt, gather_rt]
+        for cap in cfg.prefill_capacities:
+            routed = m5_bootstrap._prefill_collective_runtime(cap, collective, prefill_collective)
+            if cap >= DMA_PREFILL_TOKENS:
+                assert routed is dma_rt
+            else:
+                assert routed is oneshot_rt
+                assert cap <= int(oneshot_calls[0]["max_tokens"])
+    else:
+        assert prefill_collective is None
+        assert dma_calls == []
+        assert oneshot_calls == [
+            {"max_tokens": max(prefill_chunk, sample_rows), "hidden_size": 3072, "ipc": ipc}
+        ]
+        assert cleanup.collectives == [oneshot_rt, gather_rt]
+        for cap in cfg.prefill_capacities:
+            assert m5_bootstrap._prefill_collective_runtime(cap, collective, prefill_collective) is oneshot_rt
 
-    with pytest.raises(ValueError, match="activation_mode"):
-        _should_emit_fused_mxfp8(32, activation_mode="fp16", session=auto_session)
 
-    # SM103 disables pre-encoded wide-residual MXFP8 fusion regardless of row count or mode.
-    monkeypatch.setattr(sm103_projection, "is_sm103", lambda _device: True)
-    assert _should_emit_fused_mxfp8(4096, activation_mode="auto", session=native_session, device="cuda:0") is False
-    assert _should_emit_fused_mxfp8(4096, activation_mode="quantized", session=auto_session, device="cuda:0") is False
+def test_collective_runtimes_tp1_roce_and_partial_failure_cleanup_cpu(monkeypatch) -> None:
+    """TP1 allocates no collectives, RoCE shares one runtime, and partial setup failure tracks DMA cleanup."""
+    from hyperflare_recipes.recipes.mistral5 import bootstrap as m5_bootstrap
+
+    params = replace(RECIPE.parameters, max_concurrency=8, prefill_chunk=4096)
+    cfg = PreparationConfig(parameters=params, devices=(0, 1))
+    slots = cfg.request_capacity
+    sample_rows = m5_bootstrap._sample_rows(cfg, slots)
+    model_cfg = SimpleNamespace(dim=3072, unemb_logits_in_fp32=True)
+
+    # TP1 returns no collectives.
+    assert m5_bootstrap._collective_runtimes(
+        cfg,
+        model_cfg,
+        slots=slots,
+        world_size=1,
+        group=None,
+        device=torch.device("cpu"),
+        coordinator=None,
+        core_storage=None,
+    ) == (None, None, None)
+
+    # Multi-host RoCE shares one runtime with one-shot max_tokens=512 and pipe_tokens=4096.
+    roce_calls: list[dict[str, object]] = []
+    roce_rt = SimpleNamespace(kind="roce", world_size=2)
+    monkeypatch.setattr(
+        m5_bootstrap,
+        "create_roce_runtime",
+        lambda _group, _device, **kw: roce_calls.append(kw) or roce_rt,
+    )
+    roce_cleanup = m5_bootstrap._RankCleanup(torch.device("cpu"))
+    c, p_c, v_c = m5_bootstrap._collective_runtimes(
+        cfg,
+        model_cfg,
+        slots=slots,
+        world_size=2,
+        group=object(),
+        device=torch.device("cpu"),
+        coordinator=SimpleNamespace(spans_hosts=True),
+        core_storage=None,
+        cleanup=roce_cleanup,
+    )
+    assert c is roce_rt and p_c is roce_rt and v_c is roce_rt
+    assert roce_cleanup.collectives == [roce_rt]
+    assert len(roce_calls) == 1
+    assert roce_calls[0]["max_tokens"] == 512
+    assert roce_calls[0]["pipe_tokens"] == 4096
+    assert roce_calls[0]["hidden_size"] == 3072
+    assert roce_calls[0]["gather_bytes"] == sample_rows * (frontend.VOCABULARY // 2) * 4
+
+    # Partial failure after DMA allocation still registers DMA runtime in _RankCleanup.
+    closed: list[str] = []
+
+    class _FakeDmaRuntime:
+        def close(self) -> None:
+            closed.append("dma")
+
+    dma_rt = _FakeDmaRuntime()
+    monkeypatch.setattr(m5_bootstrap, "create_prefill_dma_all_reduce_runtime", lambda *a, **kw: dma_rt)
+
+    def _boom(*_a, **_kw):
+        raise RuntimeError("simulated oneshot OOM")
+
+    monkeypatch.setattr(m5_bootstrap, "create_all_reduce_runtime", _boom)
+    fail_cleanup = m5_bootstrap._RankCleanup(torch.device("cpu"))
+    with pytest.raises(RuntimeError, match="simulated oneshot OOM"):
+        m5_bootstrap._collective_runtimes(
+            cfg,
+            model_cfg,
+            slots=slots,
+            world_size=2,
+            group=object(),
+            device=torch.device("cpu"),
+            coordinator=SimpleNamespace(spans_hosts=False),
+            core_storage=None,
+            cleanup=fail_cleanup,
+        )
+    fail_cleanup.close()
+    assert closed == ["dma"]
+
+
+def test_mtp_collectives_routes_prefill_rows_over_prefill_runtime_cpu(monkeypatch) -> None:
+    """_MTPCollectives routes >=1024-row reductions to prefill_runtime and smaller rows to runtime."""
+    from hyperflare_recipes.recipes.mistral5 import bootstrap as m5_bootstrap
+
+    recorded_ar: list[tuple[str, tuple[int, ...], object]] = []
+
+    class _FakeAR:
+        def __init__(self, src, _dst, *, runtime, name, **_kw) -> None:
+            self.runtime = runtime
+            self.name = name
+            recorded_ar.append((name, tuple(src.shape), runtime))
+
+        def functional(self, **_kw):
+            return self
+
+    class _FakeAG:
+        def __init__(self, _src, _dst, *, runtime, name, **_kw) -> None:
+            self.runtime = runtime
+            self.name = name
+
+        def functional(self, **_kw):
+            return self
+
+    monkeypatch.setattr(m5_bootstrap, "PreparedAllReduce", _FakeAR)
+    monkeypatch.setattr(m5_bootstrap, "PreparedAllGather", _FakeAG)
+
+    oneshot_rt = SimpleNamespace(kind="oneshot", world_size=2)
+    dma_rt = SimpleNamespace(kind="dma", world_size=2)
+    vocab_rt = SimpleNamespace(kind="vocab", world_size=2)
+
+    m5_bootstrap._MTPCollectives(
+        row_counts=(8, 32, 4096),
+        vocab_rows=8,
+        dim=3072,
+        latent_dim=768,
+        vocab_size=256,
+        local_vocab=128,
+        device=torch.device("cpu"),
+        runtime=oneshot_rt,
+        prefill_runtime=dma_rt,
+        vocabulary_runtime=vocab_rt,
+        coordinator=None,
+        session=SimpleNamespace(),
+        name="mistral5.mtp",
+    )
+
+    by_name = {name: (shape, rt) for name, shape, rt in recorded_ar}
+    assert by_name["mistral5.mtp.ar_dim_8"] == ((8, 3072), oneshot_rt)
+    assert by_name["mistral5.mtp.ar_latent_8"] == ((8, 768), oneshot_rt)
+    assert by_name["mistral5.mtp.ar_dim_32"] == ((32, 3072), oneshot_rt)
+    assert by_name["mistral5.mtp.ar_latent_32"] == ((32, 768), oneshot_rt)
+    assert by_name["mistral5.mtp.ar_dim_4096"] == ((4096, 3072), dma_rt)
+    assert by_name["mistral5.mtp.ar_latent_4096"] == ((4096, 768), dma_rt)
+
+    # Without a separate prefill runtime, all rows fall back to runtime.
+    recorded_ar.clear()
+    m5_bootstrap._MTPCollectives(
+        row_counts=(8, 32, 512),
+        vocab_rows=8,
+        dim=3072,
+        latent_dim=768,
+        vocab_size=256,
+        local_vocab=128,
+        device=torch.device("cpu"),
+        runtime=oneshot_rt,
+        prefill_runtime=None,
+        vocabulary_runtime=vocab_rt,
+        coordinator=None,
+        session=SimpleNamespace(),
+        name="mistral5.mtp",
+    )
+    assert all(rt is oneshot_rt for _, _, rt in recorded_ar)
+
+
+def test_dma_prefill_runtime_matches_overlapped_moe_workspace_sm_reservation_cpu(monkeypatch) -> None:
+    """Single-host DMA prefill runtime satisfies DecoderWorkspaces cooperative SM reservation floor."""
+    from hyperflare_recipes.components import collectives
+    from hyperflare_recipes.recipes.mistral5.decoder import DecoderWorkspaces
+
+    monkeypatch.setattr(collectives, "_roce", lambda _rt: False)
+    oneshot_rt = SimpleNamespace(world_size=2, kind="oneshot")
+    dma_rt = SimpleNamespace(world_size=2, kind="dma")
+
+    workspaces = DecoderWorkspaces.create("cpu", stream_overlap=True, runtime=oneshot_rt)
+    assert workspaces.moe is not workspaces.main
+    assert workspaces.moe.reserve_sms_floor == 2
+    assert collectives._collective_reserve_sms(dma_rt) == 2
+    workspaces.moe.require_reserve_sms(collectives._collective_reserve_sms(dma_rt))

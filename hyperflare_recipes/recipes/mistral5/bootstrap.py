@@ -15,10 +15,13 @@ import torch
 
 from hyperflare_recipes.components import side_streams
 from hyperflare_recipes.components.collectives import (
+    DMA_PREFILL_TOKENS,
     PreparedAllGather,
     PreparedAllReduce,
     create_all_gather_runtime,
     create_all_reduce_runtime,
+    create_prefill_dma_all_reduce_runtime,
+    one_shot_all_reduce_tokens,
     prepare_sampling_broadcast,
 )
 from hyperflare_recipes.components.draft_sampling import PreparedDraftDistribution
@@ -189,6 +192,113 @@ def _speculative_sampling_collectives(
     if cleanup is not None:
         cleanup.collectives.append(logprob_collective)
     return sampling_collective, logprob_collective
+
+
+def _uses_prefill_dma(config: PreparationConfig) -> bool:
+    """True when single-host prefill chunks reach the PCIe DMA all-reduce threshold."""
+    return config.prefill_chunk_size >= DMA_PREFILL_TOKENS
+
+
+def _one_shot_all_reduce_tokens(
+    config: PreparationConfig,
+    slots: int,
+    *,
+    uses_prefill_dma: bool,
+) -> int:
+    """Return the token bound for the one-shot all-reduce channel."""
+    sample_rows = _sample_rows(config, slots)
+    max_absorb_tokens = _max_absorb_tokens(config, slots)
+    if uses_prefill_dma:
+        return one_shot_all_reduce_tokens(
+            decode_tokens=sample_rows,
+            prefill_capacities=config.prefill_capacities,
+            dma_threshold=DMA_PREFILL_TOKENS,
+            draft_tokens=max_absorb_tokens,
+            extra_tokens=slots,
+        )
+    return max(config.prefill_chunk_size, sample_rows, max_absorb_tokens, slots)
+
+
+def _prefill_collective_runtime(tokens: int, collective, prefill_collective):
+    """Route ``>= DMA_PREFILL_TOKENS`` prefill reductions over ``prefill_collective`` when available."""
+    if prefill_collective is not None and tokens >= DMA_PREFILL_TOKENS:
+        return prefill_collective
+    return collective
+
+
+def _collective_runtimes(
+    config: PreparationConfig,
+    model_cfg: Mistral5Config,
+    *,
+    slots: int,
+    world_size: int,
+    group,
+    device: torch.device,
+    coordinator,
+    core_storage,
+    cleanup: _RankCleanup | None = None,
+) -> tuple[object | None, object | None, object | None]:
+    """Allocate hidden, prefill, and vocabulary collectives for one Mistral 5 rank."""
+    if group is None:
+        return None, None, None
+    ipc = None if core_storage is None else core_storage.peer_storage
+    sample_rows = _sample_rows(config, slots)
+    max_tokens = max(config.prefill_chunk_size, sample_rows)
+    if coordinator is not None and coordinator.spans_hosts:
+        one_shot_tokens = _one_shot_all_reduce_tokens(config, slots, uses_prefill_dma=True)
+        gather_bytes = sample_rows * (VOCABULARY // world_size) * 4
+        runtime = create_roce_runtime(
+            group,
+            device,
+            max_tokens=one_shot_tokens,
+            pipe_tokens=max_tokens,
+            hidden_size=model_cfg.dim,
+            gather_bytes=gather_bytes,
+            ring=config.roce_ring,
+            ring_open=config.roce_chain,
+            core_storage=core_storage,
+        )
+        if cleanup is not None:
+            cleanup.collectives.append(runtime)
+        return runtime, runtime, runtime
+    prefill_collective = (
+        create_prefill_dma_all_reduce_runtime(
+            group,
+            device,
+            max_tokens=max_tokens,
+            hidden_size=model_cfg.dim,
+            ipc=ipc,
+        )
+        if _uses_prefill_dma(config)
+        else None
+    )
+    if cleanup is not None and prefill_collective is not None:
+        cleanup.collectives.append(prefill_collective)
+    one_shot_tokens = _one_shot_all_reduce_tokens(
+        config,
+        slots,
+        uses_prefill_dma=prefill_collective is not None,
+    )
+    collective = create_all_reduce_runtime(
+        group,
+        device,
+        max_tokens=one_shot_tokens,
+        hidden_size=model_cfg.dim,
+        ipc=ipc,
+    )
+    if cleanup is not None:
+        cleanup.collectives.append(collective)
+    # PreparedAllGather transports FP32 logits as two BF16 lanes per float32.
+    vocabulary_collective = create_all_gather_runtime(
+        group,
+        device,
+        max_rows=sample_rows,
+        columns=(2 if model_cfg.unemb_logits_in_fp32 else 1) * VOCABULARY,
+        ipc=ipc,
+    )
+    if cleanup is not None:
+        cleanup.collectives.append(vocabulary_collective)
+    return collective, prefill_collective, vocabulary_collective
 
 
 @dataclass(frozen=True)
@@ -813,6 +923,7 @@ class _MTPCollectives:
         logits_dtype: torch.dtype,
         device: torch.device,
         runtime,
+        prefill_runtime=None,
         vocabulary_runtime,
         coordinator,
         session,
@@ -830,10 +941,11 @@ class _MTPCollectives:
                 dim_src = torch.zeros((dim_rows[-1], dim), dtype=torch.bfloat16, device=device)
                 dim_dst = torch.empty_like(dim_src)
                 for rows in dim_rows:
+                    ar_runtime = _prefill_collective_runtime(rows, runtime, prefill_runtime)
                     ar_d = PreparedAllReduce(
                         dim_src[:rows],
                         dim_dst[:rows],
-                        runtime=runtime,
+                        runtime=ar_runtime,
                         coordinator=coordinator,
                         session=session,
                         name=f"{name}.ar_dim_{rows}",
@@ -846,10 +958,11 @@ class _MTPCollectives:
                 lat_src = torch.zeros((latent_rows[-1], latent_dim), dtype=torch.bfloat16, device=device)
                 lat_dst = torch.empty_like(lat_src)
                 for rows in latent_rows:
+                    ar_runtime = _prefill_collective_runtime(rows, runtime, prefill_runtime)
                     ar_l = PreparedAllReduce(
                         lat_src[:rows],
                         lat_dst[:rows],
-                        runtime=runtime,
+                        runtime=ar_runtime,
                         coordinator=coordinator,
                         session=session,
                         name=f"{name}.ar_latent_{rows}",
@@ -910,6 +1023,7 @@ class _SpeculativeContext:
         sequence: torch.Tensor,
         session: RecordedPreparationSession,
         runtime,
+        prefill_runtime=None,
         vocabulary_runtime,
         coordinator,
         sampling_runtime=None,
@@ -932,6 +1046,7 @@ class _SpeculativeContext:
         self.sequence = sequence
         self.session = session
         self.runtime = runtime
+        self.prefill_runtime = prefill_runtime
         self.vocabulary_runtime = vocabulary_runtime
         self.sampling_runtime = sampling_runtime
         self.logprob_runtime = logprob_runtime
@@ -972,6 +1087,7 @@ class _SpeculativeContext:
                 logits_dtype=logits_dtype,
                 device=device,
                 runtime=runtime,
+                prefill_runtime=prefill_runtime,
                 vocabulary_runtime=vocabulary_runtime,
                 coordinator=coordinator,
                 session=session,
@@ -1863,47 +1979,21 @@ def _prepare_rank_body(
         cleanup.grammar_delivery = grammar_delivery
 
         coordinator = CollectivePreparation(group) if group is not None else None
-        ipc = None if core_storage is None else core_storage.peer_storage
-        collective = vocabulary_collective = sampling_collective = logprob_collective = None
         sample_rows = _sample_rows(config, slots)
         vocab_gather_rows = _vocabulary_gather_rows(config, slots, world_size=shard.world_size)
         max_absorb_tokens = _max_absorb_tokens(config, slots)
-        max_tokens = max(config.prefill_chunk_size, sample_rows)
-        if coordinator is not None and coordinator.spans_hosts:
-            gather_bytes = max(
-                vocab_gather_rows * (VOCABULARY // shard.world_size) * 4,
-                sample_rows * 256 * 4,
-            )
-            collective = vocabulary_collective = create_roce_runtime(
-                group,
-                device,
-                max_tokens=max_tokens,
-                pipe_tokens=max_tokens,
-                hidden_size=model_cfg.dim,
-                gather_bytes=gather_bytes,
-                ring=config.roce_ring,
-                ring_open=config.roce_chain,
-                core_storage=core_storage,
-            )
-            cleanup.collectives.append(collective)
-        elif group is not None:
-            collective = create_all_reduce_runtime(
-                group,
-                device,
-                max_tokens=max_tokens,
-                hidden_size=model_cfg.dim,
-                ipc=ipc,
-            )
-            cleanup.collectives.append(collective)
-            # PreparedAllGather transports FP32 logits as two BF16 lanes per float32.
-            vocabulary_collective = create_all_gather_runtime(
-                group,
-                device,
-                max_rows=vocab_gather_rows,
-                columns=(2 if model_cfg.unemb_logits_in_fp32 else 1) * VOCABULARY,
-                ipc=ipc,
-            )
-            cleanup.collectives.append(vocabulary_collective)
+        collective, prefill_collective, vocabulary_collective = _collective_runtimes(
+            config,
+            model_cfg,
+            slots=slots,
+            world_size=shard.world_size,
+            group=group,
+            device=device,
+            coordinator=coordinator,
+            core_storage=core_storage,
+            cleanup=cleanup,
+        )
+        ipc = None if core_storage is None else core_storage.peer_storage
         sampling_collective, logprob_collective = _speculative_sampling_collectives(
             config,
             slots=slots,
@@ -1997,6 +2087,7 @@ def _prepare_rank_body(
                 sequence=sequence,
                 session=session,
                 runtime=collective,
+                prefill_runtime=prefill_collective,
                 vocabulary_runtime=vocabulary_collective,
                 coordinator=coordinator,
                 sampling_runtime=sampling_collective,
@@ -2084,6 +2175,7 @@ def _prepare_rank_body(
 
         # Construct one shared backbone decoder per prefill capacity, reused by both MTP and non-MTP modes.
         for cap in reversed(config.prefill_capacities):
+            prefill_runtime = _prefill_collective_runtime(cap, collective, prefill_collective)
             meta = Mistral5Metadata.allocate(
                 cap,
                 1,
@@ -2102,7 +2194,7 @@ def _prepare_rank_body(
                 moe_workspace=workspaces.moe,
                 name=f"prefill{cap}",
                 stream_overlap=config.stream_overlap,
-                runtime=collective,
+                runtime=prefill_runtime,
                 vocabulary_runtime=vocabulary_collective,
                 coordinator=coordinator,
             )
@@ -2439,7 +2531,14 @@ def _prepare_rank_body(
     close_resources = tuple(
         c
         for c in dict.fromkeys(
-            (*decoders, sampling_collective, logprob_collective, vocabulary_collective, collective)
+            (
+                *decoders,
+                prefill_collective,
+                sampling_collective,
+                logprob_collective,
+                vocabulary_collective,
+                collective,
+            )
         )
         if c is not None
     )
@@ -2472,6 +2571,7 @@ def _prepare_rank_body(
             session,
             coordinator,
             collective,
+            prefill_collective,
             vocabulary_collective,
             sampling_collective,
             logprob_collective,
