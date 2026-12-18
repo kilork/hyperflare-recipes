@@ -21,13 +21,18 @@ from ignition.preparation.bootstrap import common_preparation_kwargs
 from hyperflare_recipes.parameters import (
     DraftQuantizationParameters,
     NativeDenseActivationsParameters,
+    OnlineMXFP8Parameters,
     StreamOverlapParameters,
     TieredMoeOffloadParameters,
     mxfp8_packed_bytes,
 )
 
-# Replicated Pixtral vision tower + patch merger + adapter resident bytes per rank.
-_VISION_BYTES = 3_339_231_232
+# Replicated Pixtral vision tower + patch merger + adapter weights (mapped host per rank).
+_VISION_WEIGHT_BYTES = 3_339_231_232
+# GPU-resident vision scratch (12,100 patches), upload inputs, rotary cache, and metadata per rank.
+_VISION_BYTES = 941_467_248
+# Replicated tok_embeddings table (mapped host per rank).
+_EMBEDDING_BYTES = 262_144 * 3_072 * 2
 # Per-request vision feature arena slot: 16,384 merged features * 3,072 hidden * BF16.
 _VISION_SLOT_BYTES = 16_384 * 3_072 * 2
 # Rough fixed overhead beyond resident weights, continuation rows, and KV pages (scratch, graphs, CUDA context).
@@ -37,12 +42,17 @@ _PLAIN_PAGE_BYTES = 337_920
 _SPECULATIVE_PAGE_BYTES = 411_904
 _VOCAB_SIZE = 262_144
 _HIDDEN_SIZE = 3_072
+_GDP_LAYERS = 32
+_GDP_HEADS = 24
+_GDP_QK_HEAD_DIM = 128
+_GDP_V_HEAD_DIM = 64
+_GDP_HOUSEHOLDER = 3
 
 _CHECKPOINT_REPO = "mistralai/NemoChonk-Nano-95B-A7B-Preview"
 _CHECKPOINT_REVISION = "9cd610c3f4de49ebdaed5ca745acee74757713d6"
 _STORED_BYTES = 63_283_851_710
-# Sharded text backbone + MTP bytes; replicated Pixtral vision weights are tracked per rank via RankCosts.vision_bytes.
-_DEVICE_BYTES = 59_944_620_478
+# Sharded text backbone + MTP bytes; tok_embeddings and Pixtral vision weights live in mapped host.
+_DEVICE_BYTES = 59_944_620_478 - _EMBEDDING_BYTES
 _DRAFT_BYTES = 1_878_470_656
 # Routed-expert weight + scale bytes across the 28 Shortcut Latent MoE blocks:
 # 28 layers * 512 experts * (w1 [4096,384] + s1 [4096,24] + w2 [768,2048] + s2 [768,128]) uint8.
@@ -71,6 +81,21 @@ def _draft_head_bytes(fmt: str, world_size: int) -> int:
     raise ValueError(f"unsupported Mistral 5 draft head quantization format: {fmt!r}")
 
 
+def _gdp_mxfp8_savings(world_size: int) -> int:
+    """Per-rank device bytes saved by online MXFP8 on the 32 BF16 GDP mixers."""
+    heads = _GDP_HEADS // world_size
+    q = heads * _GDP_QK_HEAD_DIM
+    k = heads * _GDP_HOUSEHOLDER * _GDP_QK_HEAD_DIM
+    v = heads * _GDP_HOUSEHOLDER * _GDP_V_HEAD_DIM
+    o = heads * _GDP_V_HEAD_DIM
+    rows = q + k + v + o
+    bf16 = _GDP_LAYERS * (rows * _HIDDEN_SIZE * 2 + _HIDDEN_SIZE * o * 2)
+    mxfp8 = _GDP_LAYERS * (
+        mxfp8_packed_bytes(rows, _HIDDEN_SIZE) + mxfp8_packed_bytes(_HIDDEN_SIZE, o)
+    )
+    return bf16 - mxfp8
+
+
 def _rank_costs(state_row_bytes: int, page_bytes: int) -> RankCosts:
     return RankCosts(
         state_row_bytes=state_row_bytes,
@@ -89,6 +114,7 @@ def _checkpoint(alias: str) -> Checkpoint:
         architecture="Mistral5ForConditionalGeneration",
         stored_bytes=_STORED_BYTES,
         device_bytes=_DEVICE_BYTES,
+        mapped_host_bytes=_EMBEDDING_BYTES + _VISION_WEIGHT_BYTES,
         draft_bytes=_DRAFT_BYTES,
     )
 
@@ -99,6 +125,11 @@ class Mistral5Parameters(RecipeParameters):
 
     native_dense_activations: NativeDenseActivationsParameters = NativeDenseActivationsParameters()
     stream_overlap: StreamOverlapParameters = StreamOverlapParameters()
+    online_mxfp8: OnlineMXFP8Parameters = OnlineMXFP8Parameters(
+        enabled=True,
+        default_scope="gdp",
+        supported_scopes=("gdp",),
+    )
     tiered_moe_offload: TieredMoeOffloadParameters = TieredMoeOffloadParameters(
         offloaded_expert_bytes=_OFFLOADED_EXPERT_BYTES,
     )
@@ -112,6 +143,8 @@ class Mistral5Parameters(RecipeParameters):
 
     def adjust_weights_bytes(self, weights_bytes: int, context: ParameterContext) -> int:
         weights_bytes = super().adjust_weights_bytes(weights_bytes, context)
+        if self.online_mxfp8.enabled and context.world_size is not None:
+            weights_bytes = max(0, weights_bytes - _gdp_mxfp8_savings(context.world_size))
         fmt = self.draft_quantization.draft_head_quantization
         if (
             fmt is not None
@@ -121,6 +154,13 @@ class Mistral5Parameters(RecipeParameters):
         ):
             weights_bytes += _draft_head_bytes(fmt, context.world_size)
         return weights_bytes
+
+    def validate(self, context: ParameterContext) -> None:
+        super().validate(context)
+        if self.online_mxfp8.effective_scope != "gdp":
+            raise ValueError(
+                f"unsupported Mistral 5 online_mxfp8_scope {self.online_mxfp8.effective_scope!r}"
+            )
 
 
 def prepare(

@@ -21,7 +21,7 @@ from b12x.sequence.short_conv import short_conv_out
 
 from hyperflare_recipes.components.collectives import PreparedAllReduce
 from hyperflare_recipes.components.gated_norm import PreparedGatedRMSNorm
-from hyperflare_recipes.components.linear import UnquantizedProjection
+from hyperflare_recipes.components.linear import UnquantizedProjection, prepare_projection
 from hyperflare_recipes.components.recurrent import prepare_sequence_binding
 from ignition.preparation.scratch import ScratchArena, planned_scratch, prime_owners
 from ignition.preparation.tensor_metadata import record_numeric_tensor
@@ -453,6 +453,7 @@ class PreparedGDP:
         checkpoint_export: bool = False,
         records: GDPRecords | None = None,
         workspace: ScratchArena | torch.Tensor | None = None,
+        activation_mode: str = "auto",
         runtime=None,
         coordinator=None,
     ) -> None:
@@ -524,12 +525,14 @@ class PreparedGDP:
         for tensor in (weights.conv1d, weights.A_log, weights.dt_bias, weights.o_norm):
             record_numeric_tensor(tensor)
 
-        self.proj_qkv_gate = UnquantizedProjection(
+        self.proj_qkv_gate = prepare_projection(
             source,
             weights.wqkv_gate,
             scratch.projected_qkv_gate,
             session=session,
             name=f"{name}.wqkv_gate",
+            workspace=workspace,
+            activation_mode=activation_mode,
         )
         self.proj_decay_beta = UnquantizedProjection(
             source,
@@ -706,12 +709,14 @@ class PreparedGDP:
             activation="silu",
             norm_before_gate=False,
         )
-        self.proj_out = UnquantizedProjection(
+        self.proj_out = prepare_projection(
             scratch.gated,
             weights.wo,
             scratch.output,
             session=session,
             name=f"{name}.wo",
+            workspace=workspace,
+            activation_mode=activation_mode,
         )
         self.all_reduce = (
             PreparedAllReduce(

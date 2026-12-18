@@ -377,6 +377,24 @@ class MTPWeights:
     draft_head: object | None = None
 
 
+def _park_on_host(host_allocator, name: str, tensor: torch.Tensor):
+    """Copy a loaded device tensor into device-visible mapped host memory."""
+    region = host_allocator(name, tuple(tensor.shape), tensor.dtype)
+    region.device_view.copy_(tensor)
+    return region
+
+
+def _quantize_online_mxfp8(weight: torch.Tensor) -> MXFP8LinearWeight:
+    """Convert one BF16 GDP projection to persistent MXFP8 storage during loading."""
+    from hyperflare_recipes.components.weights import quantize_bf16_linear_as_mxfp8
+
+    packed = quantize_bf16_linear_as_mxfp8(weight, retain_scale_rows=True)
+    for plane in (packed.weight.values, packed.weight.scale_rows, packed.weight.scale_mma):
+        if plane is not None:
+            record_numeric_tensor(plane)
+    return packed
+
+
 def _quantize_draft_head(lm_head: torch.Tensor, fmt: str | None) -> object | None:
     """Quantize a rank-local BF16 vocabulary head shard for MTP draft proposals."""
     if fmt is None:
@@ -403,6 +421,8 @@ class Mistral5Weights:
     blocks: tuple[BlockWeights, ...]
     mtp: MTPWeights | None
     allocated_bytes: int
+    embedding_host_region: object | None = None
+    mapped_host_bytes: int = 0
 
     @property
     def layers(self) -> tuple[BlockWeights, ...]:
@@ -420,6 +440,8 @@ class Mistral5Weights:
         prepare_b12x_moe: bool = True,
         tiered_packer=None,
         draft_head_quantization: str | None = None,
+        host_allocator=None,
+        online_mxfp8: bool = False,
         progress=None,
     ) -> Mistral5Weights:
         if draft_head_quantization not in (None, "nvfp4", "mxfp8"):
@@ -435,9 +457,19 @@ class Mistral5Weights:
             device,
             shard=shard,
             include_mtp=include_mtp,
+            online_mxfp8=online_mxfp8,
             progress=progress,
         ) as loader:
-            embedding = loader.load_embeddings()
+            embedding_host_region = None
+            if host_allocator is not None:
+                embedding_tensor = loader.load_embeddings(temporary=True)
+                embedding_host_region = _park_on_host(
+                    host_allocator, "tok_embeddings.weight", embedding_tensor,
+                )
+                embedding = embedding_host_region.device_view
+                del embedding_tensor
+            else:
+                embedding = loader.load_embeddings()
             readout_logit, norm = loader.load_readout()
             lm_head = loader.load_lm_head()
             blocks_list: list[BlockWeights] = []
@@ -475,6 +507,8 @@ class Mistral5Weights:
             blocks=blocks,
             mtp=mtp,
             allocated_bytes=allocated_tensor_bytes(device) - before,
+            embedding_host_region=embedding_host_region,
+            mapped_host_bytes=0 if embedding_host_region is None else int(embedding_host_region.nbytes),
         )
 
 
@@ -554,6 +588,7 @@ class Mistral5WeightLoader(DirectWeightLoader):
         include_mtp: bool = True,
         include_vision: bool = False,
         validate_scales: bool = True,
+        online_mxfp8: bool = False,
         progress=None,
     ) -> None:
         super().__init__(manifest, device, prefixes=prefixes, progress=progress)
@@ -563,6 +598,7 @@ class Mistral5WeightLoader(DirectWeightLoader):
         self.include_mtp = bool(include_mtp)
         self.include_vision = bool(include_vision)
         self.validate_scales = bool(validate_scales)
+        self.online_mxfp8 = bool(online_mxfp8)
 
     @property
     def quantization(self) -> Mapping[str, Any]:
@@ -747,17 +783,31 @@ class Mistral5WeightLoader(DirectWeightLoader):
         o_range = self.shard.partition(gdp.output_dim, alignment=gdp.v_head_dim)
         beta_range = self.shard.partition(gdp.beta_dim, alignment=gdp.num_householder)
 
-        wqkv_gate = self.load_bf16_linear_group(
-            (f"{attn}.wq", f"{attn}.wk", f"{attn}.wv", f"{attn}.wo_gate"),
-            row_ranges=(q_range, k_range, v_range, o_range),
-            temporary=temporary,
-        )
+        if self.online_mxfp8:
+            wqkv_stage = self.load_bf16_linear_group(
+                (f"{attn}.wq", f"{attn}.wk", f"{attn}.wv", f"{attn}.wo_gate"),
+                row_ranges=(q_range, k_range, v_range, o_range),
+                temporary=True,
+            )
+            wqkv_gate = _quantize_online_mxfp8(wqkv_stage)
+            del wqkv_stage
+        else:
+            wqkv_gate = self.load_bf16_linear_group(
+                (f"{attn}.wq", f"{attn}.wk", f"{attn}.wv", f"{attn}.wo_gate"),
+                row_ranges=(q_range, k_range, v_range, o_range),
+                temporary=temporary,
+            )
         w_decay_beta = self.load_bf16_linear_group(
             (f"{attn}.w_decay", f"{attn}.w_beta"),
             row_ranges=(head_range, beta_range),
             temporary=temporary,
         )
-        wo = self.load_bf16_linear(f"{attn}.wo", columns=o_range, temporary=temporary)
+        if self.online_mxfp8:
+            wo_stage = self.load_bf16_linear(f"{attn}.wo", columns=o_range, temporary=True)
+            wo = _quantize_online_mxfp8(wo_stage)
+            del wo_stage
+        else:
+            wo = self.load_bf16_linear(f"{attn}.wo", columns=o_range, temporary=temporary)
         conv1d = self.load_bf16_linear_group(
             (f"{attn}.q_conv1d", f"{attn}.k_conv1d", f"{attn}.v_conv1d"),
             row_ranges=(q_range, k_range, v_range),

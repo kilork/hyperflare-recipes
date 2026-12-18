@@ -537,6 +537,7 @@ class PreparedDSAIndexer:
             topk=dsa.topk,
             mode=indexer_mode,
             page_size=PAGE_TOKENS,
+            supertile_k=4096 if indexer_mode == "prefill" else 0,
             cache_format="fp8",
         )
         self.selection = PreparedSparseIndexer(
