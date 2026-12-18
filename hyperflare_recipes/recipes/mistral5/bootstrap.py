@@ -345,6 +345,10 @@ class PreparationConfig(BasePreparationConfig):
         return self.parameters.gdp_quantization.gdp_quantization
 
     @property
+    def tiered_moe_offload(self):
+        return self.parameters.tiered_moe_offload
+
+    @property
     def mtp(self) -> bool:
         return (
             self.parameters.speculation is not None
@@ -1921,6 +1925,8 @@ def _preparation_identities(
     headers: list[str],
     config: PreparationConfig,
     world_size: int,
+    *,
+    extra_forward: dict[str, object] | None = None,
 ) -> tuple[str, dict[str, object], str]:
     """Build tuning identity, compiled-forward namespace, and server config identity."""
     tuning_payload: dict[str, object] = {
@@ -1931,7 +1937,9 @@ def _preparation_identities(
         "vision": not config.language_model_only,
         "mtp": config.mtp,
     }
-    forward_namespace: dict[str, object] = {}
+    forward_namespace: dict[str, object] = dict(extra_forward or {})
+    if extra_forward:
+        tuning_payload.update(extra_forward)
     if config.draft_head_quantization is not None:
         forward_namespace["draft_head_quantization"] = config.draft_head_quantization
     if config.gdp_quantization is not None:
@@ -1978,32 +1986,56 @@ def prepare_rank(
             include_vision=not config.language_model_only,
         )
 
-    with phase(progress, "Load model weights"), transient_storage_context(core_storage):
-        weights = Mistral5Weights.load(
-            manifest,
-            device,
-            shard=shard,
-            include_mtp=config.mtp,
-            prepare_b12x_moe=True,
-            draft_head_quantization=config.draft_head_quantization,
-            gdp_quantization=config.gdp_quantization,
-            progress=progress,
-        )
-        if config.language_model_only:
-            vision_weights = None
-        else:
-            vision_spec = PixtralVisionSpec.from_config(snapshot / "params.json")
-            with DirectWeightLoader(
+    cleanup = _RankCleanup(device)
+    from hyperflare_recipes.components.tiered_moe_offload import TieredMoeAttachment
+
+    tiered = TieredMoeAttachment.configure(
+        config.tiered_moe_offload,
+        model_tag="mistral5",
+        num_layers=model_cfg.num_moe_blocks,
+        num_experts=model_cfg.moe.num_experts,
+        hidden_size=model_cfg.moe.expert_latent_dim,
+        intermediate_size=model_cfg.moe.expert_hidden_dim // shard.world_size,
+        top_k=model_cfg.moe.num_experts_per_tok,
+        kernel_cache=config.kernel_cache,
+        router_hidden_size=model_cfg.dim,
+        manifest=manifest,
+        group=group,
+        s_active_decode=64,
+        s_active_prefill=64,
+        is_sigmoid_router=True,
+        k_dma=2,
+        k_nvme=4,
+        rank=shard.rank,
+        world_size=shard.world_size,
+    )
+    cleanup.tiered = tiered
+    try:
+        with phase(progress, "Load model weights"), transient_storage_context(core_storage):
+            weights = Mistral5Weights.load(
                 manifest,
                 device,
-                prefixes=VISION_WEIGHT_PREFIXES,
+                shard=shard,
+                include_mtp=config.mtp,
+                prepare_b12x_moe=True,
+                draft_head_quantization=config.draft_head_quantization,
+                gdp_quantization=config.gdp_quantization,
+                tiered_packer=tiered.packer,
                 progress=progress,
-            ) as vision_loader:
-                vision_weights = PixtralVisionWeights.load(vision_loader, spec=vision_spec)
-    torch.cuda.empty_cache()
-
-    cleanup = _RankCleanup(device)
-    try:
+            )
+            if config.language_model_only:
+                vision_weights = None
+            else:
+                vision_spec = PixtralVisionSpec.from_config(snapshot / "params.json")
+                with DirectWeightLoader(
+                    manifest,
+                    device,
+                    prefixes=VISION_WEIGHT_PREFIXES,
+                    progress=progress,
+                ) as vision_loader:
+                    vision_weights = PixtralVisionWeights.load(vision_loader, spec=vision_spec)
+        tiered.bind_weights(weights, device=device, core_storage=core_storage)
+        torch.cuda.empty_cache()
         return _prepare_rank_body(
             snapshot,
             config,
@@ -2018,6 +2050,7 @@ def prepare_rank(
             model_cfg=model_cfg,
             weights=weights,
             vision_weights=vision_weights,
+            tiered=tiered,
             cleanup=cleanup,
         )
     except BaseException:
@@ -2035,6 +2068,7 @@ class _RankCleanup:
         self.session: RecordedPreparationSession | None = None
         self.grammar_delivery: object | None = None
         self.collectives: list[object] = []
+        self.tiered = None
 
     def close(self) -> None:
         if torch.cuda.is_available() and self.device.type == "cuda":
@@ -2053,6 +2087,8 @@ class _RankCleanup:
         for resource in dict.fromkeys(self.collectives):
             if resource is not None:
                 resource.close()
+        if self.tiered is not None:
+            self.tiered.close()
 
 
 def _prepare_rank_body(
@@ -2070,6 +2106,7 @@ def _prepare_rank_body(
     model_cfg: Mistral5Config,
     weights: Mistral5Weights,
     vision_weights,
+    tiered,
     cleanup: _RankCleanup,
 ) -> PreparedModel:
     with phase(progress, "Allocate model state and collectives"):
@@ -2149,6 +2186,7 @@ def _prepare_rank_body(
             [s.header_sha256 for s in manifest.shards],
             config,
             shard.world_size,
+            extra_forward=dict(tiered.identity_fields()),
         )
         session = RecordedPreparationSession(
             compile_workers=config.compile_workers,
@@ -2230,6 +2268,7 @@ def _prepare_rank_body(
                 stream_overlap=config.stream_overlap,
             )
             buffers["draft_page_tables"] = spec_ctx.draft_tables
+        tiered.register_buffers(buffers)
 
     forwards: dict[str, object] = {}
     signatures: dict[str, GraphSignature] = {}
@@ -2581,6 +2620,12 @@ def _prepare_rank_body(
         compile_kinds=_COMPILED_KINDS,
     )
     cleanup.graphs = graphs
+    tiered_export = tiered.export_kwargs(
+        stream=stream,
+        graph_pool=graph_pool,
+        core_storage=core_storage,
+        serving_graph_names=tuple(graphs.keys()),
+    )
 
     session.freeze()
     pool.clear_for_preparation()
@@ -2715,8 +2760,8 @@ def _prepare_rank_body(
         session=session,
         server_config=server_config,
         memory_report=memory,
-        close_resources=close_resources,
-        export_zero_ranges=(*storage_ranges(zero_tensors), *completion.zero_ranges()),
+        close_resources=(*close_resources, *tiered.close_resources()),
+        export_zero_ranges=(*storage_ranges(zero_tensors), *completion.zero_ranges(), *tiered.zero_ranges()),
         resources=(
             weights,
             vision_weights,
@@ -2746,7 +2791,9 @@ def _prepare_rank_body(
             prefill_decoders,
             decode_decoders,
             speculative_rounds,
+            *tiered.resources(),
         ),
+        **tiered_export,
     )
 
 

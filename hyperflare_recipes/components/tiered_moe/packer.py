@@ -1105,6 +1105,10 @@ class TieredMoeConfig:
     intermediate_size: int
     top_k: int
     extents_dir: Path
+    # Width of the model hidden stream the router and lookahead predictor consume.
+    # Defaults to ``hidden_size``; latent-MoE recipes (e.g. Mistral 5) route from the
+    # residual stream while the routed experts operate on a narrower latent input.
+    router_hidden_size: int = 0
     predictor_mode: str = "none"  # "learned", "direct", or "none"
     predictor_weights_path: Path | None = None
     s_active_decode: int = 96
@@ -1127,6 +1131,12 @@ class TieredMoeConfig:
     checkpoint_key: str | None = None
 
     def __post_init__(self) -> None:
+        if self.router_hidden_size == 0:
+            object.__setattr__(self, "router_hidden_size", self.hidden_size)
+        elif self.router_hidden_size < 0:
+            raise ValueError(
+                f"router_hidden_size must be a positive integer, got {self.router_hidden_size!r}"
+            )
         if self.predictor_mode not in ("learned", "direct", "none"):
             raise ValueError(f"unsupported predictor_mode {self.predictor_mode!r}")
         if self.predictor_mode == "learned" and self.predictor_weights_path is None:

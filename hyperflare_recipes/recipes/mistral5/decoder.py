@@ -546,6 +546,9 @@ class PreparedMistral5Decoder:
         self.pool = pool
         self.metadata = metadata
         self.mode = mode
+        from hyperflare_recipes.components.tiered_moe_offload import TieredMoeRuntime
+
+        self._tiered_moe = TieredMoeRuntime.from_weights(weights)
         self.device = metadata.token_ids.device
         self.tokens = int(metadata.token_ids.numel())
         self.stream_overlap = bool(stream_overlap)
@@ -1026,6 +1029,8 @@ class PreparedMistral5Decoder:
             self._expand_grid,
             **self._expand_options,
         )
+        if self._tiered_moe is not None and self.mode in ("decode", "verify"):
+            self._tiered_moe.embed_prefetch(embeddings, meta.gdp.num_tokens)
 
         streams = scratch.streams
         _, (mixer_in, mixer_mx), second = self.entry_read(

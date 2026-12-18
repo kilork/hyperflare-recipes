@@ -163,7 +163,11 @@ class PreparedLatentMoE:
             raise ValueError("PreparedLatentMoE sources must be 2D [tokens, dim] tensors")
         if shortcut_source.shape != ffn_source.shape or shortcut_source.dtype != torch.bfloat16:
             raise ValueError("PreparedLatentMoE requires matching BF16 shortcut and FFN sources")
-        if not hasattr(weights.experts, "plan"):
+        from hyperflare_recipes.components.tiered_moe_offload import OffloadedLayerScales, OffloadedTrellisLayer
+
+        if not isinstance(weights.experts, (OffloadedLayerScales, OffloadedTrellisLayer)) and not hasattr(
+            weights.experts, "plan"
+        ):
             raise TypeError(
                 "PreparedLatentMoE requires b12x-prepared experts (load with prepare_b12x=True)"
             )
@@ -219,6 +223,12 @@ class PreparedLatentMoE:
             workspace=routed_workspace,
             reserve_sms=reserve_sms,
         )
+        self._tiered_experts = bool(getattr(self.experts, "_is_tiered_routed_experts", False))
+        if self._tiered_experts:
+            # The tiered staged experts consume per-call remapped routing ids and staged
+            # weight slabs; keep them functional so each call receives invocation-local
+            # tensors instead of the bound example ids.
+            self.experts.functional(session=session)
         self.routed_all_reduce = (
             PreparedAllReduce(
                 scratch.expert_out,
@@ -327,6 +337,20 @@ class PreparedLatentMoE:
             valid = self.num_valid_tokens if num_valid_tokens is None else num_valid_tokens
             routes = self.router(logits, num_valid_tokens=valid)
             latent = self.proj_down(shortcut_source)
+            if self._tiered_experts:
+                # The tiered lookahead predictor consumes the residual stream width (3072), not
+                # the narrower routed-expert latent input (768).
+                local = self.experts(
+                    latent,
+                    routes.ids,
+                    routes.weights,
+                    predictor_hidden=shortcut_source,
+                    num_valid_tokens=valid,
+                )
+                if output is not None and output is not local:
+                    output.copy_(local)
+                    return output
+                return local
             return self.experts(latent, routes.ids, routes.weights, output=output)
 
         if num_valid_tokens is not None and num_valid_tokens is not self.num_valid_tokens:
@@ -334,7 +358,16 @@ class PreparedLatentMoE:
         logits = self.proj_gate(shortcut_source)
         self.router(logits)
         self.proj_down(shortcut_source)
-        local = self.experts()
+        if self._tiered_experts:
+            local = self.experts(
+                self.scratch.latent,
+                self.scratch.routes.ids,
+                self.scratch.routes.weights,
+                predictor_hidden=shortcut_source,
+                num_valid_tokens=self.num_valid_tokens,
+            )
+        else:
+            local = self.experts()
         if output is not None and output is not local:
             output.copy_(local)
             return output
