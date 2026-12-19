@@ -9,8 +9,8 @@ from pathlib import Path
 
 from hyperflare_recipes.components.dflash2_geometry import DraftAttentionGeometry
 
-REPOSITORY = "z-lab/Muse-Glimmer-30B-DFlash2"
-REVISION = "b54ffdd11fa9cfe2af370012e5763d492c904128"
+REPOSITORY = "meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant"
+REVISION = "29586efd3008f8df8f0c6fd573ec283e3cd85e43"
 
 
 @dataclass(frozen=True)
@@ -44,14 +44,24 @@ class DraftConfig:
             selector_top_k=16, mask_token_id=201818, target_layer_ids=[1, 13, 25, 37, 49])
         if any(text.get("dflash_config", {}).get(name) != value for name, value in options.items()):
             raise ValueError("unsupported Muse Glimmer DFlash2 projector, selector, or context geometry")
-        for name in ("output_multiplier", "final_logit_softcapping"):
-            expected = target.text[name]
-            if text.get(name, expected) != expected or text["dflash_config"].get(name) != expected:
-                raise ValueError("unsupported Muse Glimmer DFlash2 output transform")
+        qcfg = text.get("quantization_config")
+        if qcfg is not None:
+            if (
+                not isinstance(qcfg, dict)
+                or qcfg.get("quant_method") != "modelopt"
+                or qcfg.get("quant_algo") != "W4A16_NVFP4"
+                or qcfg.get("group_size") != 16
+            ):
+                raise ValueError(f"unsupported Muse Glimmer DFlash2 quantization_config: {qcfg!r}")
         if (text["hidden_size"] != target.hidden or text["vocab_size"] != target.vocabulary
                 or text["num_target_layers"] != target.layers):
             raise ValueError("Muse Glimmer DFlash2 draft does not match the target model")
         return cls(text)
+
+    @property
+    def is_nvfp4(self):
+        qcfg = self.text.get("quantization_config")
+        return isinstance(qcfg, dict) and qcfg.get("quant_algo") == "W4A16_NVFP4"
 
     @property
     def layers(self):
@@ -70,6 +80,10 @@ class DraftConfig:
         return self.text["dflash_config"]["mask_token_id"]
 
     @property
+    def is_causal(self):
+        return bool(self.text.get("is_causal", False))
+
+    @property
     def attention(self):
         c = self.text
         return DraftAttentionGeometry(c["num_attention_heads"], c["num_key_value_heads"], c["head_dim"],
@@ -77,5 +91,5 @@ class DraftConfig:
 
     def validate_shard(self, shard):
         self.attention.local(shard)
-        shard.partition(self.text["hidden_size"], alignment=64)
+        shard.partition(self.text["hidden_size"], alignment=128)
         shard.partition(self.text["intermediate_size"], alignment=128)

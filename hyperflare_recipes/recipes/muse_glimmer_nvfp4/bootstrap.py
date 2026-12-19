@@ -135,8 +135,6 @@ def prepare(snapshot, config, *, progress=None, core_storage):
                                 draft_snapshot=config.draft_snapshot if config.dflash else None, vision=vision)
     del manifest
     release_unused()
-    transient = contextlib.ExitStack()
-    transient.enter_context(core_storage.transient())
     layout = continuation_layout(weights.config, shard, dflash=config.dflash)
     snapshots = layout.snapshot_capacity(config.snapshot_budget_bytes)
     if snapshots < 1:
@@ -277,8 +275,10 @@ def prepare(snapshot, config, *, progress=None, core_storage):
                         admission_buffers=admission, draft_state=enabled)
                     fields = row_inputs if mode == "snapshot" else ("request_state_rows", *admission.__dataclass_fields__)
                     add(name, forward, mode, capacity, 1, (*fields, "page_tables", *commands.buffers()), enabled=enabled)
-    with phase(progress, "Prepare and tune kernels") as stage, transient:
-        tuning = session.tune(show_progress=progress is not None, console=stage.console)
+    with phase(progress, "Prepare and tune kernels") as stage:
+        transient_ctx = core_storage.transient() if core_storage is not None else contextlib.nullcontext()
+        with transient_ctx:
+            tuning = session.tune(show_progress=progress is not None, console=stage.console)
     if speculation is not None:
         speculation.release_examples()
     examples.clear()

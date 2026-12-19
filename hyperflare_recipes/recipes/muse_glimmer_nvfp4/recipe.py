@@ -51,19 +51,14 @@ def usage(prepared):
 # 90.16 MiB.
 _GRAPH_BYTES = 6_226_612_060
 
-RECIPE = Recipe(name="muse_glimmer_nvfp4", served_model_name="Muse-Glimmer-30B",
-    # `meta-models/Muse-Glimmer-30B` and `original-el8/Muse-Glimmer-30B-NVFP4` publish no sampling
-    # parameters on their model cards; the recipe selects unit temperature with top-p and top-k
-    # filtering disabled.
-    sampling_defaults=SamplingDefaults(temperature=1., top_p=1., top_k=-1),
+RECIPE = Recipe(name="muse_glimmer_nvfp4", served_model_name="Muse-Glimmer-1.5-30B",
+    sampling_defaults=SamplingDefaults(temperature=1., top_p=0.95, top_k=64),
     prepare=prepare, usage=usage,
-    checkpoints=(Checkpoint(alias="muse-glimmer-30b-w4a4", repository="original-el8/Muse-Glimmer-30B-NVFP4",
-        revision="b47e1e9f77d9a86e18cda5e318c68c632a7fbe59", architecture="MuseGlimmerForConditionalGeneration",
-        # `stored_bytes` is the index `total_size`, which covers the separate input-scale shard.
-        # `device_bytes` holds every stored text and vision tensor (23,380,399,360 payload bytes) plus the drafter;
-        # the export inventory's 28,885.60 MiB of resident weights exceeds that by the expanded block scales.
-        stored_bytes=23_380_728_424, device_bytes=28_492_369_664, expansion_bytes=1_796_377_242,
-        draft_bytes=5_544_328_424),),
+    checkpoints=(Checkpoint(alias="muse-glimmer-1.5-30b-nvfp4",
+        repository="meta-models/Muse-Glimmer-1.5-30B-NVFP4",
+        revision="10be8b0abc62ea899ac715f7d9ad29517b203604", architecture="MuseGlimmerForConditionalGeneration",
+        stored_bytes=17_401_429_896, device_bytes=24_000_000_000, expansion_bytes=2_000_000_000,
+        draft_bytes=1_870_271_176),),
     # Declared context 1,048,576 over the native 131,072; no rope scaling — the sliding layers are bounded at 2048
     # and the full layers carry no positional encoding, so the window is page-bound (ignition/planning.py).
     # Eight admitted requests by default and sixteen at `--max-concurrency 16` on one 96 GB RTX PRO 6000; 128 packed

@@ -3,15 +3,15 @@
 
 """Muse Spark's recipient-header prompt syntax plus bracketed <|patch|> images for Muse Glimmer."""
 
+import hashlib
 import json
 from pathlib import Path
 
 from hyperflare_recipes.components.image_specs import muse_glimmer_image_spec
 from ignition.preparation import runtime_core_pb2 as p
-from ignition.preparation.frontend import prepare_frontend as _prepare_frontend
+from ignition.preparation.frontend import annotated_template_asset, prepare_frontend as _prepare_frontend
 from hyperflare_recipes.recipes.muse_spark.frontend import FRONTEND as _SPARK_FRONTEND
 from hyperflare_recipes.recipes.muse_spark.frontend import prepare_frontend as _prepare_spark_frontend
-from hyperflare_recipes.recipes.muse_spark.frontend import runtime_assets as _runtime_assets
 
 TEMPLATE_PATCH = Path(__file__).with_name("assets") / "chat_template.patch.json"
 IMAGE_TOKEN = "<|patch|>"
@@ -21,13 +21,18 @@ VIDEO_TOKEN = "<|video|>"
 IMAGE_TOKEN_ID = 200092
 VIDEO_TOKEN_ID = 200091
 
-FRONTEND = dict(
-    _SPARK_FRONTEND,
-    image_preparation=p.MUSE_GLIMMER_IMAGE_PREPARATION,
-    image_layout=p.WINDOWED_IMAGE_LAYOUT,
-    image_tokens=dict(feature_token=IMAGE_TOKEN_ID, span=None),
-    rejected_tokens=[VIDEO_TOKEN_ID],
+FRONTEND = dict(_SPARK_FRONTEND, rejected_tokens=[VIDEO_TOKEN_ID])
+_IMAGE_PREPARATION = getattr(
+    p,
+    "MUSE_GLIMMER_IMAGE_PREPARATION",
+    getattr(p, "WINDOWED_PATCH_IMAGE_PREPARATION", None),
 )
+if _IMAGE_PREPARATION is not None and hasattr(p, "WINDOWED_IMAGE_LAYOUT"):
+    FRONTEND.update(
+        image_preparation=_IMAGE_PREPARATION,
+        image_layout=p.WINDOWED_IMAGE_LAYOUT,
+        image_tokens=dict(feature_token=IMAGE_TOKEN_ID, span=None),
+    )
 
 
 def _require_atomic_token(tokenizer, token: str, expected_id: int | None = None) -> int:
@@ -61,5 +66,21 @@ def prepare_frontend(snapshot, *, eos_token_ids, vision: bool = True):
     return _prepare_frontend(snapshot, eos_token_ids=settings["eos_token_ids"], image_spec=image_spec)
 
 
+def template_asset(snapshot):
+    source = (Path(snapshot) / "chat_template.jinja").read_bytes()
+    opening, closing = b"{%- generation %}", b"{%- endgeneration %}"
+    if source.count(opening) != 1 or source.count(closing) != 1:
+        raise ValueError("Muse-Glimmer chat template must contain one assistant generation span")
+    stripped = source.replace(opening, b"{%- if true %}").replace(closing, b"{%- endif %}")
+    return annotated_template_asset(stripped, TEMPLATE_PATCH)
+
+
 def runtime_assets(snapshot):
-    return _runtime_assets(snapshot, patch=TEMPLATE_PATCH)
+    snapshot = Path(snapshot)
+    tokenizer = snapshot / "tokenizer.json"
+    with tokenizer.open("rb") as source:
+        digest = hashlib.file_digest(source, "sha256").hexdigest()
+    return {
+        "tokenizer": {"path": str(tokenizer), "sha256": digest},
+        "chat_template": template_asset(snapshot),
+    }

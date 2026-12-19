@@ -747,7 +747,7 @@ class DirectWeightLoader:
         zeros = torch.zeros if temporary else persistent_zeros
         allocate = None if temporary else persistent_empty
         values = zeros((total_rows, stored_k // 2), dtype=torch.uint8, device=self.device)
-        scales = torch.zeros((total_rows, stored_k // 16), dtype=torch.float8_e4m3fn, device=self.device)
+        scales = zeros((total_rows, stored_k // 16), dtype=torch.float8_e4m3fn, device=self.device)
         offset = 0
         for source, scale in parts:
             end = offset + source.shape[0]

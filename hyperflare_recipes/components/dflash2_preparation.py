@@ -22,7 +22,7 @@ class DFlash2Preparation:
                  vocabulary_top_k=None, target_topk_runtime=None, logprob_runtime=None,
                  final_logit_softcapping=None, selector_softcap_mode="before_correction",
                  valid_vocabulary=None, embedding_norm_weight=None,
-                 ):
+                 head_activation_mode="a16", output_multiplier=1.):
         width = verification_width if study_width is None else study_width
         if type(width) is not int or not 1 <= width <= 16:
             raise ValueError("DFlash2 verification capacity must be an integer in [1,16]")
@@ -44,11 +44,12 @@ class DFlash2Preparation:
         self.forwards = SimpleNamespace(decoder=decoder,
             context=partial(PreparedContext, runtime=gather_runtime, coordinator=coordinator, examples=self.examples),
             draft=partial(PreparedDraft, embedding=embedding, head=head,
-                output_multiplier=1., final_logit_softcapping=final_logit_softcapping,
+                output_multiplier=output_multiplier, final_logit_softcapping=final_logit_softcapping,
                 selector_softcap_mode=selector_softcap_mode, valid_vocabulary=valid_vocabulary,
                 embedding_norm_weight=embedding_norm_weight,
                 embedding_runtime=gather_runtime, examples=self.examples,
-                shortlist_only=shortlist_only, shortlist_runtime=shortlist_runtime), markov=None)
+                shortlist_only=shortlist_only, shortlist_runtime=shortlist_runtime,
+                head_activation_mode=head_activation_mode), markov=None)
         self.rng = SpeculativeRngState.allocate(pool.backing.device, capacity=requests.capacity)
         self.generation, self.offset = torch.zeros_like(requests.generation), torch.zeros_like(requests.generation)
         block_size = width if block_size is None else block_size
@@ -76,6 +77,18 @@ class DFlash2Preparation:
         self.scratch = self.draft_scratch = None
         self.examples.clear()
         self.examples = None
+
+    def __copy__(self):
+        clone = object.__new__(type(self))
+        clone.__dict__.update(self.__dict__)
+        return clone
+
+    def __getstate__(self):
+        # Forward tracing never reads catalog registries or constructor closures.
+        state = dict(self.__dict__)
+        state["owners"] = []
+        state["forwards"] = None
+        return state
 
 
 class PreparedContextAbsorption:

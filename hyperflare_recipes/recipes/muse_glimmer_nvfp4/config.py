@@ -12,6 +12,7 @@ from pathlib import Path
 
 from hyperflare_recipes.components.modelopt import modelopt_nvfp4_layers
 from hyperflare_recipes.recipes.muse_spark.config import AttentionGeometry
+from ignition.preparation.quantization import quantized_layers
 from .draft_config import DraftConfig
 
 PREFIX = "model.language_model"
@@ -61,6 +62,23 @@ class ModelConfig:
             if not c.get(name):
                 raise ValueError(f"Muse Glimmer text config requires {name}")
         quant = config.get("quantization_config")
+        if isinstance(quant, Mapping) and quant.get("quant_algo") == "MIXED_PRECISION":
+            quantization = dict(quantized_layers(config))
+            attention = set(PROJECTIONS[:5])
+            mlp = set(PROJECTIONS[5:])
+            for layer in range(c["num_hidden_layers"]):
+                for projection in PROJECTIONS:
+                    name = f"{PREFIX}.layers.{layer}.{projection}"
+                    entry = quantization.get(name)
+                    expected = "W4A16_NVFP4" if projection in attention else "NVFP4"
+                    if not isinstance(entry, Mapping) or entry.get("quant_algo") != expected:
+                        raise ValueError(f"{name}: expected {expected} quantization for Muse Glimmer 1.5")
+                for suffix in ("embed_tokens", "lm_head"):
+                    name = f"{PREFIX}.{suffix}" if suffix == "embed_tokens" else suffix
+                    entry = quantization.get(name)
+                    if not isinstance(entry, Mapping) or entry.get("quant_algo") != "W4A16_NVFP4":
+                        raise ValueError(f"{name}: expected W4A16_NVFP4 quantization for Muse Glimmer 1.5")
+            return cls(c, quantization)
         groups = quant.get("config_groups") if isinstance(quant, Mapping) else None
         group_0 = groups.get("group_0") if isinstance(groups, Mapping) else None
         if isinstance(group_0, Mapping):

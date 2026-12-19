@@ -12,10 +12,16 @@ from pathlib import Path
 import torch
 
 from hyperflare_recipes.components.weights import DirectWeightLoader, MLPWeights
+from ignition.preparation.persistent import allocated_tensor_bytes, persistent_copy, persistent_empty
+from ignition.preparation.tensor_metadata import record_numeric_tensor
 from .config import PREFIX, ModelConfig
 from .draft_config import DraftConfig
 
 VISION_PREFIX = "model.vision_"
+_FP4_E2M1_TABLE = (
+    0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0,
+    -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0,
+)
 
 
 @dataclass(frozen=True)
@@ -60,17 +66,13 @@ class ModelWeights:
             config = loader.config
             if draft_snapshot is not None:
                 config = replace(config, draft=DraftConfig.load(draft_snapshot, config))
-            first, last = shard.partition(config.hidden)
-            embedding = loader.load_tensor(PREFIX + ".embed_tokens.weight", extent=(slice(None), slice(first, last)))
+            embedding = loader.load_embedding()
             norm = loader.load_tensor(PREFIX + ".norm.weight")
-            first, last, width = config.vocabulary_partition(shard)
-            head = torch.zeros((width, config.hidden), dtype=torch.bfloat16, device=device)
-            loader._copy(head[:last-first], loader._sources["lm_head.weight"][first:last])
-            loader._session.flush()
+            head = loader.load_head()
             layers = tuple(loader.load_layer(i) for i in range(config.layers))
         draft = None
         if draft_snapshot is not None:
-            from hyperflare_recipes.components.dflash2_weights import DraftWeights
+            from .draft_weights import DraftWeights
             with loading():
                 draft = DraftWeights.load(draft_snapshot, config.draft, device, shard, progress=progress)
         tower = None
@@ -106,7 +108,59 @@ class MuseGlimmerWeightLoader(DirectWeightLoader):
         return self.config.quantization
 
     def _selected_names(self):
-        return {n for n in super()._selected_names() if n.startswith(PREFIX + ".") or n == "lm_head.weight"}
+        return {n for n in super()._selected_names() if n.startswith(PREFIX + ".") or n.startswith("lm_head.")}
+
+    def _dequantize_w4a16(self, prefix):
+        if (self.quantization.get(prefix) or {}).get("quant_algo") != "W4A16_NVFP4":
+            raise ValueError(f"{prefix}: expected W4A16_NVFP4 quantization")
+        source = self._sources[prefix + ".weight"]
+        scale = self._sources[prefix + ".weight_scale"]
+        scale2 = self._sources[prefix + ".weight_scale_2"]
+        rows, packed = source.shape
+        hidden = packed * 2
+        if (source.dtype != torch.uint8 or scale.dtype != torch.float8_e4m3fn
+                or scale.shape != (rows, hidden // 16)
+                or scale2.dtype != torch.float32 or scale2.numel() != 1
+                or not bool((torch.isfinite(scale2) & (scale2 > 0)).all())):
+            raise ValueError(f"{prefix}: invalid W4A16_NVFP4 storage")
+        gain = float(scale2.item())
+        out = persistent_empty((rows, hidden), dtype=torch.bfloat16, device=self.device)
+        lut = torch.tensor(_FP4_E2M1_TABLE, dtype=torch.float32, device=self.device)
+        chunk_rows = 4096
+        w_buf = torch.empty((chunk_rows, packed), dtype=torch.uint8, device=self.device)
+        s_buf = torch.empty((chunk_rows, hidden // 16), dtype=torch.float8_e4m3fn, device=self.device)
+        for start in range(0, rows, chunk_rows):
+            count = min(chunk_rows, rows - start)
+            w = w_buf[:count]
+            s = s_buf[:count]
+            self._copy(w, source[start:start + count], numeric=False)
+            self._copy(s, scale[start:start + count], numeric=False)
+            self._session.flush()
+            lo = lut[(w & 0x0F).to(torch.int64)]
+            hi = lut[((w >> 4) & 0x0F).to(torch.int64)]
+            deq = torch.stack((lo, hi), dim=-1).view(count, hidden // 16, 16)
+            out[start:start + count].copy_(
+                (deq * (s.float() * gain).unsqueeze(-1)).reshape(count, hidden).to(torch.bfloat16)
+            )
+        record_numeric_tensor(out)
+        return out
+
+    def load_embedding(self):
+        prefix = PREFIX + ".embed_tokens"
+        if prefix in self.quantization:
+            return self._dequantize_w4a16(prefix)
+        first, last = self.shard.partition(self.config.hidden)
+        return self.load_tensor(prefix + ".weight", extent=(slice(None), slice(first, last)))
+
+    def load_head(self):
+        first, last, width = self.config.vocabulary_partition(self.shard)
+        if "lm_head" in self.quantization:
+            head = self._dequantize_w4a16("lm_head")
+            return head if (first, last) == (0, head.shape[0]) else persistent_copy(head[first:last])
+        head = torch.zeros((width, self.config.hidden), dtype=torch.bfloat16, device=self.device)
+        self._copy(head[:last-first], self._sources["lm_head.weight"][first:last])
+        self._session.flush()
+        return head
 
     def load_layer(self, layer):
         shard = self.shard

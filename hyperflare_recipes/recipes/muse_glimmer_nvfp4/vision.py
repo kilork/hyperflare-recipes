@@ -14,9 +14,15 @@ from b12x.preparation import PreparationSession
 from hyperflare_recipes.components.linear import UnquantizedProjection
 from hyperflare_recipes.components.varlen_attention import PreparedVarlenAttention
 from ignition.preparation.rebuild_manifest import weight_container
+from ignition.preparation.persistent import persistent_empty
 from ignition.preparation.scratch import ScratchArena
+from ignition.preparation.tensor_metadata import record_numeric_tensor
 
 PATCH_CAPACITIES = (1024, 4096, 16384)
+_FP4_E2M1_TABLE = (
+    0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0,
+    -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0,
+)
 PIXEL_WIDTH = 1176
 POSITION_TABLE = 1024
 WINDOW_PATCHES = 1024
@@ -155,7 +161,87 @@ class VisionWeights:
             *(TOWER_PREFIX + path for path in qkv_paths),
             *extra_names,
         )
-        loaded = dict(zip(names, loader.load_tensors(names), strict=True))
+
+        def temporary_tensor(name):
+            source = loader._sources[name]
+            tensor = torch.empty(source.shape, dtype=source.dtype, device=loader.device)
+            loader._copy(tensor, source, numeric=False)
+            return tensor
+
+        def load_vision_tensor(name, *, persistent=True):
+            prefix = name.removesuffix(".weight")
+            quant = loader.quantization.get(prefix)
+            if not isinstance(quant, dict):
+                if persistent:
+                    return loader.load_tensor(name)
+                return temporary_tensor(name)
+            algo = quant.get("quant_algo")
+            if algo == "MXFP8":
+                weight = temporary_tensor(name)
+                scales = temporary_tensor(prefix + ".weight_scale_inv")
+                loader._session.flush()
+                if (weight.dtype != torch.float8_e4m3fn or weight.ndim != 2
+                        or weight.shape[1] % 32 or scales.dtype != torch.uint8
+                        or scales.shape != (weight.shape[0], weight.shape[1] // 32)):
+                    raise ValueError(f"{prefix}: invalid MXFP8 vision weight storage")
+                if bool((scales == 255).any()):
+                    raise ValueError(f"{prefix}: MXFP8 scale byte 255 encodes NaN")
+                multipliers = torch.ldexp(
+                    torch.ones_like(scales, dtype=torch.float32), scales.int() - 127
+                )
+                values = (
+                    weight.float().reshape(weight.shape[0], -1, 32)
+                    * multipliers[..., None]
+                ).flatten(-2).to(torch.bfloat16)
+                out = (persistent_empty if persistent else torch.empty)(
+                    weight.shape, dtype=torch.bfloat16, device=loader.device
+                )
+                out.copy_(values)
+                if persistent:
+                    record_numeric_tensor(out)
+                del weight, scales, values, multipliers
+                return out
+            if algo == "W4A16_NVFP4":
+                weight = temporary_tensor(name)
+                scales = temporary_tensor(prefix + ".weight_scale")
+                scale2 = temporary_tensor(prefix + ".weight_scale_2")
+                loader._session.flush()
+                if (weight.dtype != torch.uint8 or weight.ndim != 2
+                        or scales.dtype != torch.float8_e4m3fn
+                        or scales.shape != (weight.shape[0], weight.shape[1] // 8)
+                        or scale2.dtype != torch.float32 or scale2.numel() != 1):
+                    raise ValueError(f"{prefix}: invalid W4A16_NVFP4 vision weight storage")
+                if not bool((torch.isfinite(scale2) & (scale2 > 0)).all()):
+                    raise ValueError(f"{prefix}: W4A16_NVFP4 global scale must be positive")
+                gain = float(scale2.item())
+                rows, packed = weight.shape
+                hidden = packed * 2
+                lut = torch.tensor(_FP4_E2M1_TABLE, dtype=torch.float32, device=loader.device)
+                out = (persistent_empty if persistent else torch.empty)(
+                    (rows, hidden), dtype=torch.bfloat16, device=loader.device
+                )
+                chunk_rows = 2048
+                for start in range(0, rows, chunk_rows):
+                    end = min(start + chunk_rows, rows)
+                    w = weight[start:end]
+                    s = scales[start:end]
+                    lo = lut[(w & 0x0F).long()]
+                    hi = lut[((w >> 4) & 0x0F).long()]
+                    deq = torch.stack((lo, hi), dim=-1).view(end - start, hidden // 16, 16)
+                    out[start:end].copy_(
+                        (deq * (s.float() * gain).unsqueeze(-1)).reshape(end - start, hidden).to(torch.bfloat16)
+                    )
+                if persistent:
+                    record_numeric_tensor(out)
+                del weight, scales, scale2
+                return out
+            raise ValueError(f"{prefix}: unsupported vision quantization {algo!r}")
+
+        qkv_names = {TOWER_PREFIX + path for path in qkv_paths}
+        loaded = {
+            name: load_vision_tensor(name, persistent=name not in qkv_names)
+            for name in names
+        }
         if any(tensor.dtype != torch.bfloat16 for tensor in loaded.values()):
             raise ValueError("Muse Glimmer vision weights require BF16 storage")
 
@@ -163,10 +249,18 @@ class VisionWeights:
         projections = {path: loaded[TOWER_PREFIX + path] for path in projection_paths}
         for index in range(len(module.layers)):
             for part in ("weight", "bias"):
-                projections[f"layers.{index}.attn.qkv.{part}"] = torch.cat([
+                parts = [
                     loaded[f"{TOWER_PREFIX}layers.{index}.attn.{proj}_proj.{part}"]
                     for proj in ("q", "k", "v")
-                ], dim=0).contiguous()
+                ]
+                shape = (sum(part_tensor.shape[0] for part_tensor in parts), *parts[0].shape[1:])
+                qkv = persistent_empty(shape, dtype=torch.bfloat16, device=loader.device)
+                offset = 0
+                for part_tensor in parts:
+                    qkv[offset:offset + part_tensor.shape[0]].copy_(part_tensor)
+                    offset += part_tensor.shape[0]
+                record_numeric_tensor(qkv)
+                projections[f"layers.{index}.attn.qkv.{part}"] = qkv
         projections["adapter.fc1.weight"] = loaded[ADAPTER_PREFIX + "fc1.weight"]
         projections["adapter.fc2.weight"] = loaded[ADAPTER_PREFIX + "fc2.weight"]
         projections["projection.weight"] = loaded[PROJECTION_NAME]

@@ -28,10 +28,13 @@ class SpeculativePreparation(DFlash2Preparation):
             return PreparedDecoder(weights, scratch, metadata, pool, embedding_runtime=None, examples=examples,
                                    **kwargs)
 
+        options = weights.config.draft.text.get("dflash_config", {})
+        draft_output_multiplier = float(options.get("output_multiplier", 1.0))
+        draft_final_logit_softcapping = options.get("final_logit_softcapping")
         super().__init__(weights, pool, requests, inputs, scratch, decoder=decoder,
             embedding=weights.embedding, head=weights.head, page_tokens=PAGE_TOKENS,
             completion=completion, frame=frame, sequence=sequence, session=session, workspace=workspace,
-            verification_width=weights.config.draft.block_size, examples=examples)
-        options = weights.config.draft.text["dflash_config"]
-        self.forwards.draft = partial(self.forwards.draft, output_multiplier=options["output_multiplier"],
-                                      final_logit_softcapping=options["final_logit_softcapping"])
+            verification_width=weights.config.draft.block_size, examples=examples,
+            embedding_norm_weight=None, output_multiplier=draft_output_multiplier,
+            final_logit_softcapping=draft_final_logit_softcapping,
+            head_activation_mode="a16")

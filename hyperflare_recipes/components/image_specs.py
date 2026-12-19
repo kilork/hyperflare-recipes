@@ -246,9 +246,10 @@ def _extract_muse_glimmer(image, _model):
         "max_image_tokens": max_image_tokens,
         "image_mean": image.get("image_mean"),
         "image_std": image.get("image_std"),
-        "image_token": "<|patch|>",
-        "start_token": "<|image_start|>",
-        "end_token": "<|image_end|>",
+        "envelope": {
+            "start_token": "<|image_start|>",
+            "end_token": "<|image_end|>",
+        },
     }
 
 
@@ -259,7 +260,7 @@ def muse_glimmer_image_spec() -> ImageProcessorSpec:
     still pins an Ignition revision preceding NVIDIA/hyperflare-inference#229.
     """
     return ImageProcessorSpec(
-        profile="muse_glimmer",
+        profile="windowed_patch",
         label="Muse Glimmer",
         processor_fields={"processor_class": "MuseGlimmerProcessor"},
         image_processor_key="image_processor",

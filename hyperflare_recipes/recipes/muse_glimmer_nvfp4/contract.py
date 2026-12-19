@@ -4,8 +4,9 @@
 """Muse Spark's text contract with Glimmer's frontend and, when prepared, its vision graphs."""
 
 from ignition.preparation import contract as c
-from ignition.preparation.runtime_core_pb2 import WINDOWED_IMAGE_LAYOUT
+from ignition.preparation import runtime_core_pb2 as p
 from hyperflare_recipes.recipes.muse_spark.contract import prepare as _prepare
+WINDOWED_IMAGE_LAYOUT = getattr(p, "WINDOWED_IMAGE_LAYOUT", None)
 
 from .frontend import FRONTEND
 
