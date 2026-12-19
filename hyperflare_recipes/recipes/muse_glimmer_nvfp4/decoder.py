@@ -104,8 +104,9 @@ class PreparedFeedForward(torch.nn.Module):
 class PreparedDecoder:
     def __init__(self, weights, scratch, metadata, pool, *, mode, runtime, embedding_runtime,
                  vocabulary_runtime, coordinator, session, name, workspace, examples=None,
-                 scoring=None, vision_state=None):
+                 scoring=None, vision_state=None, vocabulary_parallel: bool = False):
         self.weights = weights
+        self.vocabulary_parallel = bool(vocabulary_parallel)
         self.scratch = scratch
         self.pool = pool
         self.verify = mode == "verify"
@@ -152,15 +153,22 @@ class PreparedDecoder:
             )
         )
         self.head = PreparedVocabularyProjection(
-            scratch.hidden, weights.head, scratch.local_logits, scratch.logits,
+            scratch.hidden, weights.head, scratch.local_logits,
+            scratch.local_logits if self.vocabulary_parallel else scratch.logits,
             runtime=vocabulary_runtime, coordinator=coordinator, session=session,
             name=name + ".head", workspace=workspace,
+            gather=not self.vocabulary_parallel,
         ).functional(session=session)
+        self.local_logits = (
+            scratch.local_logits
+            if (self.vocabulary_parallel or weights.shard.world_size > 1)
+            else scratch.logits
+        )
         self.output_multiplier = c["output_multiplier"]
         self.softcap = c["final_logit_softcapping"]
 
     def release_outputs(self) -> None:
-        self.scratch = self.auxiliary = None
+        self.scratch = self.auxiliary = self.local_logits = None
 
     def __call__(self, metadata):
         m = metadata
