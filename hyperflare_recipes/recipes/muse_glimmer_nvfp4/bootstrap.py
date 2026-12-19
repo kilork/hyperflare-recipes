@@ -126,13 +126,27 @@ def prepare(snapshot, config, *, progress=None, core_storage):
     device = torch.device("cuda", config.device)
     torch.cuda.set_device(device)
     vision = not config.language_model_only
+    host_regions: list[object] = []
+    if core_storage is not None:
+        def host_allocate(name, shape, dtype):
+            region = core_storage.host_allocate(name, shape, dtype)
+            host_regions.append(region)
+            return region
+    else:
+        from ignition.preparation.storage_views import MappedHostAllocation
+
+        def host_allocate(name, shape, dtype):
+            region = MappedHostAllocation(tuple(shape), dtype, device, write_combined=False)
+            host_regions.append(region)
+            return region
     with phase(progress, "Inspect checkpoint"):
         manifest = inspect_indexed_checkpoint(snapshot)
         headers = [s.header_sha256 for s in manifest.shards]
         draft_headers = ([s.header_sha256 for s in inspect_indexed_checkpoint(config.draft_snapshot).shards]
                          if config.dflash else [])
     weights = ModelWeights.load(manifest, device, shard=shard, progress=progress, core_storage=core_storage,
-                                draft_snapshot=config.draft_snapshot if config.dflash else None, vision=vision)
+                                draft_snapshot=config.draft_snapshot if config.dflash else None, vision=vision,
+                                host_allocator=host_allocate)
     del manifest
     release_unused()
     layout = continuation_layout(weights.config, shard, dflash=config.dflash)
@@ -315,8 +329,9 @@ def prepare(snapshot, config, *, progress=None, core_storage):
                                        draft_lag=0 if config.dflash else None,
                                        image_slots=config.image_concurrency if vision else None))
     free, total = torch.cuda.mem_get_info(device)
+    vision_host_bytes = 0 if weights.vision is None else int(getattr(weights.vision, "mapped_host_bytes", 0))
     memory = dict(rank=0, world_size=1, device=config.device, weights_bytes=weights.allocated_bytes,
-        mapped_host_bytes=0, offloaded_bytes=0, continuation_bytes=pool.backing.nbytes, state_rows=state_rows,
+        mapped_host_bytes=vision_host_bytes, offloaded_bytes=0, continuation_bytes=pool.backing.nbytes, state_rows=state_rows,
         preparation_state_rows=int(pool.memory_capacity[0].item()),
         preparation_state_bytes=int(pool.memory_capacity[0].item()) * layout.row_bytes,
         pages=pages, page_bytes=page_bytes(weights.config, shard), page_tokens=PAGE_TOKENS,
@@ -350,5 +365,6 @@ def prepare(snapshot, config, *, progress=None, core_storage):
         session=session, server_config=server_config, memory_report=memory,
         export_zero_ranges=(*(() if scoring is None else scoring.zero_ranges()), *storage_ranges(disposable), *completion.zero_ranges()),
         resources=(scoring, weights, pool, requests, inputs, admission, commands, arena, forwards, compiled, stream,
-            graph_pool, session, scratch_pool, graph_buffers, speculation, vision_state, vision_inputs, vision_prefill),
-        close_resources=() if scoring is None else (scoring,))
+            graph_pool, session, scratch_pool, graph_buffers, speculation, vision_state, vision_inputs, vision_prefill,
+            *host_regions),
+        close_resources=(*host_regions, *(() if scoring is None else (scoring,))))

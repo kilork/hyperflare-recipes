@@ -135,9 +135,11 @@ class VisionScratch:
 class VisionWeights:
     parameters: dict[str, torch.Tensor]
     projections: dict[str, torch.Tensor]
+    mapped_host_bytes: int = 0
+    host_regions: tuple[object, ...] = ()
 
     @classmethod
-    def load(cls, module, loader) -> VisionWeights:
+    def load(cls, module, loader, *, host_allocator=None) -> VisionWeights:
         parameter_paths = []
         projection_paths = []
         qkv_paths = []
@@ -168,10 +170,28 @@ class VisionWeights:
             loader._copy(tensor, source, numeric=False)
             return tensor
 
+        host_regions: list[object] = []
+
+        def allocate(name, shape, dtype, *, persistent=True):
+            if persistent and host_allocator is not None:
+                region = host_allocator(name, shape, dtype)
+                host_regions.append(region)
+                return region.device_view
+            return (persistent_empty if persistent else torch.empty)(
+                shape, dtype=dtype, device=loader.device
+            )
+
         def load_vision_tensor(name, *, persistent=True):
             prefix = name.removesuffix(".weight")
             quant = loader.quantization.get(prefix)
             if not isinstance(quant, dict):
+                if persistent and host_allocator is not None:
+                    tensor = temporary_tensor(name)
+                    out = allocate(name, tuple(tensor.shape), tensor.dtype)
+                    out.copy_(tensor)
+                    record_numeric_tensor(out)
+                    del tensor
+                    return out
                 if persistent:
                     return loader.load_tensor(name)
                 return temporary_tensor(name)
@@ -193,9 +213,7 @@ class VisionWeights:
                     weight.float().reshape(weight.shape[0], -1, 32)
                     * multipliers[..., None]
                 ).flatten(-2).to(torch.bfloat16)
-                out = (persistent_empty if persistent else torch.empty)(
-                    weight.shape, dtype=torch.bfloat16, device=loader.device
-                )
+                out = allocate(name, weight.shape, torch.bfloat16, persistent=persistent)
                 out.copy_(values)
                 if persistent:
                     record_numeric_tensor(out)
@@ -217,9 +235,7 @@ class VisionWeights:
                 rows, packed = weight.shape
                 hidden = packed * 2
                 lut = torch.tensor(_FP4_E2M1_TABLE, dtype=torch.float32, device=loader.device)
-                out = (persistent_empty if persistent else torch.empty)(
-                    (rows, hidden), dtype=torch.bfloat16, device=loader.device
-                )
+                out = allocate(name, (rows, hidden), torch.bfloat16, persistent=persistent)
                 chunk_rows = 2048
                 for start in range(0, rows, chunk_rows):
                     end = min(start + chunk_rows, rows)
@@ -254,7 +270,10 @@ class VisionWeights:
                     for proj in ("q", "k", "v")
                 ]
                 shape = (sum(part_tensor.shape[0] for part_tensor in parts), *parts[0].shape[1:])
-                qkv = persistent_empty(shape, dtype=torch.bfloat16, device=loader.device)
+                qkv = allocate(
+                    f"{TOWER_PREFIX}layers.{index}.attn.qkv.{part}",
+                    shape, torch.bfloat16,
+                )
                 offset = 0
                 for part_tensor in parts:
                     qkv[offset:offset + part_tensor.shape[0]].copy_(part_tensor)
@@ -264,7 +283,9 @@ class VisionWeights:
         projections["adapter.fc1.weight"] = loaded[ADAPTER_PREFIX + "fc1.weight"]
         projections["adapter.fc2.weight"] = loaded[ADAPTER_PREFIX + "fc2.weight"]
         projections["projection.weight"] = loaded[PROJECTION_NAME]
-        return cls(parameters, projections)
+        return cls(parameters, projections,
+                   mapped_host_bytes=sum(int(region.nbytes) for region in host_regions),
+                   host_regions=tuple(host_regions))
 
 
 class _Linear(torch.nn.Module):

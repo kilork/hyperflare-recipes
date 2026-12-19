@@ -58,7 +58,7 @@ class ModelWeights:
 
     @classmethod
     def load(cls, manifest, device, *, shard, progress=None, core_storage=None, draft_snapshot=None,
-             vision=False):
+             vision=False, host_allocator=None):
         """``vision`` loads the BF16 tower, adapter and projection; the text-only path reads none of them."""
         before = torch.cuda.memory_allocated(device)
         loading = nullcontext if core_storage is None else core_storage.transient
@@ -80,7 +80,9 @@ class ModelWeights:
             from .vision import VisionWeights
             with loading(), DirectWeightLoader(manifest, device, prefixes=(VISION_PREFIX,), progress=progress,
                                                progress_label="Load vision weights") as loader:
-                tower = VisionWeights.load(vision_model(manifest.snapshot), loader)
+                tower = VisionWeights.load(
+                    vision_model(manifest.snapshot), loader, host_allocator=host_allocator,
+                )
         return cls(config, shard, embedding, norm, head, layers, torch.cuda.memory_allocated(device) - before,
                    draft=draft, vision=tower)
 

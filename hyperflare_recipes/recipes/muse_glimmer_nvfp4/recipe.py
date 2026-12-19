@@ -50,6 +50,8 @@ def usage(prepared):
 # capture pool 1,126.00 MiB + disposable vision arena 843.03 MiB + other owned tensors 1,008.16 MiB + graph I/O
 # 90.16 MiB.
 _GRAPH_BYTES = 6_226_612_060
+# BF16 vision tower, adapter and projection weights are kept in mapped host memory per rank.
+_VISION_HOST_BYTES = 3_900_000_000
 
 RECIPE = Recipe(name="muse_glimmer_nvfp4", served_model_name="Muse-Glimmer-1.5-30B",
     sampling_defaults=SamplingDefaults(temperature=1., top_p=0.95, top_k=64),
@@ -58,7 +60,7 @@ RECIPE = Recipe(name="muse_glimmer_nvfp4", served_model_name="Muse-Glimmer-1.5-3
         repository="meta-models/Muse-Glimmer-1.5-30B-NVFP4",
         revision="10be8b0abc62ea899ac715f7d9ad29517b203604", architecture="MuseGlimmerForConditionalGeneration",
         stored_bytes=17_401_429_896, device_bytes=24_000_000_000, expansion_bytes=2_000_000_000,
-        draft_bytes=1_870_271_176),),
+        mapped_host_bytes=_VISION_HOST_BYTES, draft_bytes=1_870_271_176),),
     # Declared context 1,048,576 over the native 131,072; no rope scaling — the sliding layers are bounded at 2048
     # and the full layers carry no positional encoding, so the window is page-bound (ignition/planning.py).
     # Eight admitted requests by default and sixteen at `--max-concurrency 16` on one 96 GB RTX PRO 6000; 128 packed
