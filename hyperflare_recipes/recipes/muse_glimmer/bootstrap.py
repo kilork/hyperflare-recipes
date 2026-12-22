@@ -98,8 +98,9 @@ class PreparationConfig(BasePreparationConfig):
             raise TypeError("Muse-Glimmer PreparationConfig requires MuseGlimmerParameters")
         resolve_kv_dtype(self.kv_cache_dtype)
         if self.hosts is None:
-            if len(self.devices) != 1 or self.devices[0] < 0:
-                raise ValueError("Local Glimmer preparation requires one GPU")
+            if (len(self.devices) not in (1, 2) or min(self.devices) < 0
+                    or len(set(self.devices)) != len(self.devices)):
+                raise ValueError("Local Glimmer preparation requires one or two distinct GPUs; one GPU per host for distributed runs")
         elif len(self.hosts) != 2 or len(self.devices) != 2 or min(self.devices) < 0:
             raise ValueError("Distributed Glimmer preparation requires two hosts with one GPU each")
         validate_host_topology(self.roce_ring, self.roce_chain, self.hosts)
@@ -256,27 +257,88 @@ def prepare_rank(snapshot, config: PreparationConfig, *, rank: int, group, progr
             requests, config, completion, frame=frame, shard=shard
         )
         coordinator = CollectivePreparation(group) if group is not None else None
-        collective = None
+        collective = prefill_collective = vocabulary_collective = embedding_collective = None
+        shortlist_collective = target_topk_collective = logprob_collective = None
         if coordinator is not None:
-            if not coordinator.spans_hosts:
-                raise ValueError("TP2 Glimmer preparation requires two hosts")
             local_vocab = weights.config.vocabulary_partition(shard)[2]
-            local_hidden = weights.config.hidden // world_size
-            collective = create_roce_runtime(
-                group, device,
-                max_tokens=max(slots, config.decode_tokens, draft_rows),
-                pipe_tokens=tokens,
-                hidden_size=weights.config.hidden,
-                gather_bytes=2 * max(
-                    max(slots, config.decode_samples, draft_rows) * local_vocab,
-                    # RoCE gathers the full BF16 prefill matrix in one transfer.
-                    tokens * local_hidden,
-                ),
-                core_storage=core_storage,
-                ring=config.roce_ring,
-                ring_open=config.roce_chain,
-            )
-        prefill_collective = vocabulary_collective = embedding_collective = collective
+            if coordinator.spans_hosts:
+                local_hidden = weights.config.hidden // world_size
+                collective = create_roce_runtime(
+                    group, device,
+                    max_tokens=max(slots, config.decode_tokens, draft_rows),
+                    pipe_tokens=tokens,
+                    hidden_size=weights.config.hidden,
+                    gather_bytes=2 * max(
+                        max(slots, config.decode_samples, draft_rows) * local_vocab,
+                        # RoCE gathers the full BF16 prefill matrix in one transfer.
+                        tokens * local_hidden,
+                    ),
+                    core_storage=core_storage,
+                    ring=config.roce_ring,
+                    ring_open=config.roce_chain,
+                )
+                prefill_collective = vocabulary_collective = embedding_collective = collective
+                shortlist_collective = target_topk_collective = logprob_collective = collective
+            else:
+                from hyperflare_recipes.components.collectives import (
+                    create_all_gather_runtime,
+                    create_all_reduce_runtime,
+                )
+                from hyperflare_recipes.components.vocabulary_logprobs import _SUMMARY as LOGPROB_SUMMARY
+                from hyperflare_recipes.components.vocabulary_topk import (
+                    bounded_vocabulary_top_k,
+                    topk_packet_bf16_cols,
+                )
+
+                ipc = None if core_storage is None else core_storage.peer_storage
+                collective = create_all_reduce_runtime(
+                    group,
+                    device,
+                    max_tokens=tokens,
+                    hidden_size=weights.config.hidden,
+                    ipc=ipc,
+                )
+                prefill_collective = collective
+                vocabulary_collective = create_all_gather_runtime(
+                    group,
+                    device,
+                    max_rows=config.decode_samples,
+                    columns=local_vocab * world_size,
+                    ipc=ipc,
+                )
+                embedding_collective = create_all_gather_runtime(
+                    group,
+                    device,
+                    max_rows=tokens,
+                    columns=weights.config.hidden,
+                    ipc=ipc,
+                )
+                if config.dflash:
+                    top_k = bounded_vocabulary_top_k(RECIPE.sampling_defaults, capacity=64)
+                    selector_top_k = weights.config.draft.text["dflash_config"]["selector_top_k"]
+                    shortlist_cols = ((selector_top_k * 4 + 63) // 64) * 64
+                    topk_cols = topk_packet_bf16_cols(top_k)
+                    shortlist_collective = create_all_gather_runtime(
+                        group,
+                        device,
+                        max_rows=tokens,
+                        columns=shortlist_cols * world_size,
+                        ipc=ipc,
+                    )
+                    target_topk_collective = create_all_gather_runtime(
+                        group,
+                        device,
+                        max_rows=tokens,
+                        columns=topk_cols * world_size,
+                        ipc=ipc,
+                    )
+                    logprob_collective = create_all_gather_runtime(
+                        group,
+                        device,
+                        max_rows=tokens,
+                        columns=LOGPROB_SUMMARY * 2 * world_size,
+                        ipc=ipc,
+                    )
         identity = hashlib.sha256(
             json.dumps(
                 dict(
@@ -385,6 +447,10 @@ def prepare_rank(snapshot, config: PreparationConfig, *, rank: int, group, progr
                 runtime=collective,
                 vocabulary_runtime=vocabulary_collective,
                 embedding_runtime=embedding_collective,
+                shortlist_runtime=shortlist_collective,
+                target_topk_runtime=target_topk_collective,
+                logprob_runtime=logprob_collective,
+                result_runtime=embedding_collective,
                 coordinator=coordinator,
                 verification_width=max(config.speculative_widths),
                 block_size=weights.config.draft.block_size,

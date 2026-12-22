@@ -124,8 +124,11 @@ def prepare(
     from ignition.preparation.rank_group import prepare_group
     from .bootstrap import PreparationConfig, prepare as prepare_single, prepare_rank
 
-    if plan.world_size != (1 if ranks is None else 2):
-        raise ValueError("Glimmer requires one GPU per host on one or two hosts")
+    if ranks is None:
+        if plan.world_size not in (1, 2):
+            raise ValueError("Glimmer requires one or two GPUs on one host")
+    elif plan.world_size != 2:
+        raise ValueError("Glimmer requires two hosts with one GPU each")
     draft_snapshot = None
     draft_is_embedded = False
     if plan.speculation is not None:
@@ -153,7 +156,7 @@ def prepare(
     config = PreparationConfig(
         draft_snapshot=draft_snapshot,
         draft_is_embedded=draft_is_embedded,
-        devices=(0,) * plan.world_size,
+        devices=tuple(range(plan.world_size)) if ranks is None else (0,) * plan.world_size,
         hosts=None if ranks is None else ranks.hosts,
         **common_preparation_kwargs(
             plan,
@@ -162,7 +165,7 @@ def prepare(
             retain_graphs=retain_graphs,
         ),
     )
-    if ranks is None:
+    if plan.world_size == 1:
         return prepare_single(snapshot, config, progress=progress, core_storage=core_storage)
     return prepare_group(
         snapshot,
@@ -202,7 +205,7 @@ RECIPE = Recipe(
             expansion_bytes=_EMBEDDING_EXPANSION,
         ),
     ),
-    context=262_144,
+    context=1_048_576,
     page_tokens=PAGE_TOKENS,
     verification_rows=0,
     parameters=MuseGlimmerParameters(
