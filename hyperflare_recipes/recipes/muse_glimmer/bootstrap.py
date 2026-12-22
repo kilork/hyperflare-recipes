@@ -38,6 +38,7 @@ from ignition.preparation.scratch import GraphBufferPool, ScratchArena
 from ignition.preparation.tuning import RecordedPreparationSession, with_autotune_effort
 from ignition.progress import phase
 
+from hyperflare_recipes.components.collectives import DMA_PREFILL_TOKENS
 from hyperflare_recipes.components.grammar_delivery import attach_recipe_grammar_delivery
 from hyperflare_recipes.components.paged_batch import BatchInputs, Metadata, PreparedBatch
 from hyperflare_recipes.components.paged_generation import PreparedGeneration
@@ -283,6 +284,7 @@ def prepare_rank(snapshot, config: PreparationConfig, *, rank: int, group, progr
                 from hyperflare_recipes.components.collectives import (
                     create_all_gather_runtime,
                     create_all_reduce_runtime,
+                    create_prefill_dma_all_reduce_runtime,
                 )
                 from hyperflare_recipes.components.vocabulary_logprobs import _SUMMARY as LOGPROB_SUMMARY
                 from hyperflare_recipes.components.vocabulary_topk import (
@@ -299,6 +301,17 @@ def prepare_rank(snapshot, config: PreparationConfig, *, rank: int, group, progr
                     ipc=ipc,
                 )
                 prefill_collective = collective
+                if config.prefill_chunk_size >= DMA_PREFILL_TOKENS:
+                    dma_collective = create_prefill_dma_all_reduce_runtime(
+                        group,
+                        device,
+                        max_tokens=config.prefill_chunk_size,
+                        hidden_size=weights.config.hidden,
+                        ipc=ipc,
+                        async_transfer_enabled=False,
+                    )
+                    if dma_collective is not None:
+                        prefill_collective = dma_collective
                 vocabulary_collective = create_all_gather_runtime(
                     group,
                     device,
@@ -507,7 +520,11 @@ def prepare_rank(snapshot, config: PreparationConfig, *, rank: int, group, progr
                         m,
                         pool,
                         mode=mode,
-                        runtime=prefill_collective if mode == "prefill" else collective,
+                        runtime=(
+                            prefill_collective
+                            if mode == "prefill" and capacity >= DMA_PREFILL_TOKENS
+                            else collective
+                        ),
                         embedding_runtime=embedding_collective,
                         vocabulary_runtime=vocabulary_collective,
                         coordinator=coordinator,
@@ -776,7 +793,11 @@ def prepare_rank(snapshot, config: PreparationConfig, *, rank: int, group, progr
             speculative_round_shapes=config.speculative_round_shapes,
             speculative_graph_budget=config.speculative_graph_budget,
         )
-    channels = (collective,)
+    channels = (
+        (collective,)
+        if prefill_collective is None or prefill_collective is collective
+        else (collective, prefill_collective)
+    )
     disposable = [
         prefill_storage,
         decode_storage,
