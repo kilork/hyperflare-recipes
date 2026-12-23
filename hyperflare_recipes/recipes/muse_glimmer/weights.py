@@ -58,6 +58,7 @@ class ModelWeights:
         core_storage=None,
         draft_snapshot=None,
         vision: bool = False,
+        host_allocator=None,
     ):
         config = ModelConfig.load(manifest.metadata_path)
         first, last, width = config.vocabulary_partition(shard)
@@ -84,7 +85,9 @@ class ModelWeights:
             from .vision import VisionWeights
 
             with transient_storage_context(core_storage):
-                vision_weights = VisionWeights.load(manifest, config, device, progress=progress)
+                vision_weights = VisionWeights.load(
+                    manifest, config, device, progress=progress, host_allocator=host_allocator,
+                )
         return cls(
             config,
             shard,

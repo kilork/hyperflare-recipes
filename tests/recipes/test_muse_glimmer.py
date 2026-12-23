@@ -160,7 +160,9 @@ def test_two_host_partitions(checkpoint, assistant, rank):
         assert continuation_layout(model, shard, kv_dtype="fp8", dflash=enabled).row_bytes == cost.state_row_bytes
     config = PreparationConfig(devices=(0, 0), hosts=("first", "second"), draft_snapshot=assistant)
     assert config.completion_token_capacity == 8
-    with pytest.raises(ValueError, match="one GPU"):
+    local = PreparationConfig(devices=(0, 1), hosts=None, draft_snapshot=assistant)
+    assert local.hosts is None and local.devices == (0, 1)
+    with pytest.raises(ValueError, match="distinct GPUs"):
         replace(config, hosts=None)
 
 
@@ -261,6 +263,51 @@ def test_multimodal_frontend_and_language_model_only(checkpoint):
     )
     cfg = PreparationConfig(parameters=lm_only_params)
     assert cfg.vision is False and cfg.image_concurrency == 0
+
+
+def test_host_vision_relieves_gpu_vision_bytes_and_requires_vision(tmp_path):
+    from hyperflare_recipes.recipes.muse_glimmer.recipe import (
+        _VISION_BYTES,
+        _VISION_RANK_BYTES,
+        _VISION_UPLOAD_BYTES,
+    )
+    from ignition.cli.config import Configuration
+    from ignition.cli.preparation import Host, derive
+    from ignition.errors import UsageError
+    from ignition.parameters import ParameterContext
+    from ignition.planning import Gpu
+    from hyperflare_recipes.recipes import ResolvedModel
+
+    assert RECIPE.parameters.host_vision is False
+    cfg = Configuration(tmp_path / "config.toml", {}, exists=True)
+    model = ResolvedModel(RECIPE, RECIPE.checkpoints[0])
+    host = Host((Gpu(0, "Blackwell", "GPU-0", 32 << 30, 31 << 30, (12, 0)),), None)
+    native = derive(cfg, model, host, gpus="0", parameters=replace(RECIPE.parameters, max_concurrency=4))
+    hosted = derive(
+        cfg,
+        model,
+        host,
+        gpus="0",
+        parameters=replace(RECIPE.parameters, max_concurrency=4, host_vision=True),
+    )
+    assert hosted.graph_bytes == native.graph_bytes - _VISION_BYTES
+    assert hosted.graph_bytes == native.graph_bytes - (_VISION_RANK_BYTES - _VISION_UPLOAD_BYTES)
+    assert hosted.pages > native.pages
+
+    invalid = replace(
+        RECIPE.parameters,
+        host_vision=True,
+        vision=replace(RECIPE.parameters.vision, language_model_only=True),
+    )
+    with pytest.raises(UsageError, match="host-vision"):
+        invalid.validate(
+            ParameterContext(
+                recipe=RECIPE,
+                checkpoint=RECIPE.checkpoints[0],
+                root=invalid,
+                defaults=RECIPE.parameters,
+            )
+        )
 
 
 def test_vision_memory_accounting_replicated_on_tp2_and_relieved_by_language_model_only(tmp_path):

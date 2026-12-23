@@ -14,7 +14,14 @@ from typing import Any
 
 from ignition.declaration import Checkpoint, RankCosts, RankUsage, Recipe, SamplingDefaults
 from ignition.errors import UsageError
-from ignition.parameters import ParameterContext, RecipeParameters, SpeculationParameters, VisionParameters
+from ignition.parameters import (
+    ParameterContext,
+    ParameterScope,
+    RecipeParameters,
+    SpeculationParameters,
+    VisionParameters,
+    param,
+)
 from ignition.preparation.bootstrap import common_preparation_kwargs
 
 from hyperflare_recipes.parameters import KvCacheDtypeParameters, NativeDenseActivationsParameters
@@ -89,6 +96,32 @@ class MuseGlimmerParameters(RecipeParameters):
     )
     native_dense_activations: NativeDenseActivationsParameters = NativeDenseActivationsParameters()
     vision: VisionParameters = VisionParameters(separable_encoder=True)
+    host_vision: bool = param(
+        False,
+        flag="--host-vision",
+        group="advanced options",
+        manifest_key="host_vision",
+        dict_key="host_vision",
+        scope=ParameterScope.DEPLOYMENT,
+        default_label="GPU vision weights",
+        help="keep the BF16 vision tower, adapter, and projection in mapped host memory"
+             " (~3.6 GiB) to free VRAM for KV cache; the default keeps native quantized"
+             " vision weights on the GPU",
+        status_label=lambda v: "host-mapped vision" if v else None,
+    )
+
+    def _host_maps_vision(self) -> bool:
+        return self.host_vision and self.vision is not None and not self.vision.language_model_only
+
+    def validate(self, context: ParameterContext) -> None:
+        super().validate(context)
+        if self.host_vision and (self.vision is None or self.vision.language_model_only):
+            raise UsageError("--host-vision requires the vision encoder and cannot be combined with --language-model-only")
+
+    def adjust_rank_costs(self, costs: Any, context: ParameterContext) -> Any:
+        if self._host_maps_vision():
+            costs = replace(costs, vision_bytes=_VISION_UPLOAD_BYTES)
+        return super().adjust_rank_costs(costs, context)
 
 
 def inspect_replacement(metadata, replacement):
@@ -124,8 +157,11 @@ def prepare(
     from ignition.preparation.rank_group import prepare_group
     from .bootstrap import PreparationConfig, prepare as prepare_single, prepare_rank
 
-    if plan.world_size != (1 if ranks is None else 2):
-        raise ValueError("Glimmer requires one GPU per host on one or two hosts")
+    if ranks is None:
+        if plan.world_size not in (1, 2):
+            raise ValueError("Glimmer requires one or two GPUs on one host")
+    elif plan.world_size != 2:
+        raise ValueError("Glimmer requires two hosts with one GPU each")
     draft_snapshot = None
     draft_is_embedded = False
     if plan.speculation is not None:
@@ -153,7 +189,7 @@ def prepare(
     config = PreparationConfig(
         draft_snapshot=draft_snapshot,
         draft_is_embedded=draft_is_embedded,
-        devices=(0,) * plan.world_size,
+        devices=tuple(range(plan.world_size)) if ranks is None else (0,) * plan.world_size,
         hosts=None if ranks is None else ranks.hosts,
         **common_preparation_kwargs(
             plan,
@@ -162,7 +198,7 @@ def prepare(
             retain_graphs=retain_graphs,
         ),
     )
-    if ranks is None:
+    if plan.world_size == 1:
         return prepare_single(snapshot, config, progress=progress, core_storage=core_storage)
     return prepare_group(
         snapshot,

@@ -19,6 +19,7 @@ from ignition.components.vision_delivery import PreparedFeaturePublication
 from ignition.preparation.persistent import allocated_tensor_bytes, persistent_cat, persistent_copy
 from ignition.preparation.rebuild_manifest import weight_container
 from ignition.preparation.scratch import ScratchArena
+from ignition.preparation.tensor_metadata import record_numeric_tensor
 
 PATCH_CAPACITIES = (1024, 4096, 16384)
 PIXEL_WIDTH = 1176
@@ -35,6 +36,10 @@ WIDTH = 6656
 PERCEPTION_NORM_EPS = 1e-5
 FEATURE_TOKEN = 200092
 MAX_IMAGES = 4
+_FP4_E2M1_TABLE = (
+    0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0,
+    -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0,
+)
 PATCHES = PATCH_CAPACITIES[-1]
 FEATURES = MAX_IMAGES * (PATCHES // 4)
 TOWER_PREFIX = "model.vision_tower."
@@ -286,11 +291,29 @@ class VisionWeights:
     adapter_fc2: torch.Tensor
     projection: torch.Tensor
     allocated_bytes: int
+    mapped_host_bytes: int = 0
+    host_regions: tuple[object, ...] = ()
 
     @classmethod
-    def load(cls, manifest, config, device, *, progress=None) -> VisionWeights:
+    def load(
+        cls,
+        manifest,
+        config,
+        device,
+        *,
+        progress=None,
+        host_allocator=None,
+    ) -> VisionWeights:
         if config.vision is None:
             raise ValueError("Muse-Glimmer VisionWeights requires vision_config in config.json")
+        if host_allocator is not None:
+            return cls._load_host(
+                manifest,
+                config,
+                device,
+                progress=progress,
+                host_allocator=host_allocator,
+            )
         v = config.vision
         before = allocated_tensor_bytes(device)
         with DirectWeightLoader(
@@ -379,6 +402,208 @@ class VisionWeights:
             adapter_fc2=adapter_fc2,
             projection=projection,
             allocated_bytes=allocated_tensor_bytes(device) - before,
+        )
+
+    @classmethod
+    def _load_host(cls, manifest, config, device, *, progress, host_allocator) -> VisionWeights:
+        v = config.vision
+        before = allocated_tensor_bytes(device)
+        host_regions: list[object] = []
+        with DirectWeightLoader(
+            manifest,
+            device,
+            prefixes=(TOWER_PREFIX, ADAPTER_PREFIX, PROJECTION_NAME + "."),
+            progress=progress,
+            progress_label="Load vision weights",
+        ) as loader:
+            def allocate(name, shape, dtype):
+                region = host_allocator(name, tuple(shape), dtype)
+                host_regions.append(region)
+                return region.device_view
+
+            def temporary(name):
+                source = loader._sources[name]
+                tensor = torch.empty(source.shape, dtype=source.dtype, device=loader.device)
+                loader._copy(tensor, source, numeric=False)
+                loader._session.flush()
+                return tensor
+
+            def temporary_bfloat16(name):
+                tensor = temporary(name)
+                if tensor.dtype != torch.bfloat16:
+                    converted = tensor.to(torch.bfloat16)
+                    del tensor
+                    return converted
+                return tensor
+
+            def store_host(name, tensor):
+                out = allocate(name, tuple(tensor.shape), tensor.dtype)
+                out.copy_(tensor)
+                record_numeric_tensor(out)
+                return out
+
+            def load_bfloat16(name):
+                tensor = temporary_bfloat16(name)
+                out = store_host(name, tensor)
+                del tensor
+                return out
+
+            def dequant(name, *, persistent):
+                prefix = name.removesuffix(".weight")
+                quant = loader.quantization.get(prefix)
+                if not isinstance(quant, dict):
+                    tensor = temporary_bfloat16(name)
+                    if not persistent:
+                        return tensor
+                    out = store_host(name, tensor)
+                    del tensor
+                    return out
+                algo = quant.get("quant_algo")
+                if algo == "MXFP8":
+                    weight = temporary(name)
+                    scales = temporary(prefix + ".weight_scale_inv")
+                    if (
+                        weight.dtype != torch.float8_e4m3fn
+                        or weight.ndim != 2
+                        or weight.shape[1] % 32
+                        or scales.dtype != torch.uint8
+                        or scales.shape != (weight.shape[0], weight.shape[1] // 32)
+                    ):
+                        raise ValueError(f"{prefix}: invalid MXFP8 vision weight storage")
+                    if bool((scales == 255).any()):
+                        raise ValueError(f"{prefix}: MXFP8 scale byte 255 encodes NaN")
+                    multipliers = torch.ldexp(
+                        torch.ones_like(scales, dtype=torch.float32), scales.int() - 127
+                    )
+                    values = (
+                        weight.float().reshape(weight.shape[0], -1, 32)
+                        * multipliers[..., None]
+                    ).flatten(-2).to(torch.bfloat16)
+                    out = store_host(name, values) if persistent else values
+                    del weight, scales, multipliers, values
+                    return out
+                if algo == "W4A16_NVFP4":
+                    weight = temporary(name)
+                    scales = temporary(prefix + ".weight_scale")
+                    scale2 = temporary(prefix + ".weight_scale_2")
+                    if (
+                        weight.dtype != torch.uint8
+                        or weight.ndim != 2
+                        or scales.dtype != torch.float8_e4m3fn
+                        or scales.shape != (weight.shape[0], weight.shape[1] // 8)
+                        or scale2.dtype != torch.float32
+                        or scale2.numel() != 1
+                    ):
+                        raise ValueError(f"{prefix}: invalid W4A16_NVFP4 vision weight storage")
+                    if not bool((torch.isfinite(scale2) & (scale2 > 0)).all()):
+                        raise ValueError(f"{prefix}: W4A16_NVFP4 global scale must be positive")
+                    gain = float(scale2.item())
+                    rows, packed = weight.shape
+                    hidden = packed * 2
+                    lut = torch.tensor(_FP4_E2M1_TABLE, dtype=torch.float32, device=loader.device)
+                    out = (
+                        allocate(name, (rows, hidden), torch.bfloat16)
+                        if persistent
+                        else torch.empty((rows, hidden), dtype=torch.bfloat16, device=loader.device)
+                    )
+                    chunk_rows = 2048
+                    for start in range(0, rows, chunk_rows):
+                        end = min(start + chunk_rows, rows)
+                        w = weight[start:end]
+                        s = scales[start:end]
+                        lo = lut[(w & 0x0F).to(torch.int64)]
+                        hi = lut[((w >> 4) & 0x0F).to(torch.int64)]
+                        deq = torch.stack((lo, hi), dim=-1).view(end - start, hidden // 16, 16)
+                        out[start:end].copy_(
+                            (deq * (s.float() * gain).unsqueeze(-1)).reshape(end - start, hidden).to(torch.bfloat16)
+                        )
+                    if persistent:
+                        record_numeric_tensor(out)
+                    del weight, scales, scale2
+                    return out
+                raise ValueError(f"{prefix}: unsupported vision quantization {algo!r}")
+
+            raw_patch = temporary_bfloat16(TOWER_PREFIX + "patch_embedder.patch_embedding.weight")
+            patch_embedding = store_host(
+                TOWER_PREFIX + "patch_embedder.patch_embedding.weight",
+                permute_patch_embedding_weight(raw_patch),
+            )
+            del raw_patch
+
+            position_embedding_table = load_bfloat16(
+                TOWER_PREFIX + "patch_embedder.position_embedding_table.weight"
+            )
+
+            def norm_pair(prefix: str) -> tuple[torch.Tensor, torch.Tensor]:
+                return load_bfloat16(prefix + ".weight"), load_bfloat16(prefix + ".bias")
+
+            def linear_with_bias(prefixes: tuple[str, ...]):
+                if len(prefixes) == 1:
+                    prefix = prefixes[0]
+                    return dequant(prefix + ".weight", persistent=True), load_bfloat16(prefix + ".bias")
+                weights = [dequant(prefix + ".weight", persistent=False) for prefix in prefixes]
+                biases = [temporary_bfloat16(prefix + ".bias") for prefix in prefixes]
+                name = prefixes[0].rsplit(".", 1)[0] + ".qkv"
+                shape = (sum(t.shape[0] for t in weights), *weights[0].shape[1:])
+                weight = allocate(name + ".weight", shape, torch.bfloat16)
+                offset = 0
+                for part in weights:
+                    weight[offset:offset + part.shape[0]].copy_(part)
+                    offset += part.shape[0]
+                record_numeric_tensor(weight)
+                bias = allocate(name + ".bias", (sum(t.shape[0] for t in biases),), torch.bfloat16)
+                offset = 0
+                for part in biases:
+                    bias[offset:offset + part.shape[0]].copy_(part)
+                    offset += part.shape[0]
+                record_numeric_tensor(bias)
+                del weights, biases
+                return weight, bias
+
+            ln_pre = norm_pair(TOWER_PREFIX + "ln_pre")
+            ln_post = norm_pair(TOWER_PREFIX + "ln_post")
+            layers = []
+            for index in range(v["num_hidden_layers"]):
+                base = f"{TOWER_PREFIX}layers.{index}"
+                qkv_weight, qkv_bias = linear_with_bias(
+                    tuple(f"{base}.attn.{role}_proj" for role in ("q", "k", "v"))
+                )
+                proj_weight, proj_bias = linear_with_bias((f"{base}.attn.proj",))
+                fc1_weight, fc1_bias = linear_with_bias((f"{base}.mlp.fc1",))
+                fc2_weight, fc2_bias = linear_with_bias((f"{base}.mlp.fc2",))
+                layers.append(
+                    VisionLayerWeights(
+                        norm1=norm_pair(f"{base}.norm1"),
+                        norm2=norm_pair(f"{base}.norm2"),
+                        qkv_weight=qkv_weight,
+                        qkv_bias=qkv_bias,
+                        proj_weight=proj_weight,
+                        proj_bias=proj_bias,
+                        fc1_weight=fc1_weight,
+                        fc1_bias=fc1_bias,
+                        fc2_weight=fc2_weight,
+                        fc2_bias=fc2_bias,
+                    )
+                )
+            adapter_fc1 = load_bfloat16(ADAPTER_PREFIX + "fc1.weight")
+            adapter_fc2 = load_bfloat16(ADAPTER_PREFIX + "fc2.weight")
+            projection = load_bfloat16(PROJECTION_NAME + ".weight")
+        torch.cuda.synchronize(device)
+        return cls(
+            layer_types=tuple(v["layer_types"]),
+            layer_norm_eps=float(v["layer_norm_eps"]),
+            rope_theta=float(v["rope_parameters"]["rope_theta"]),
+            patch_embedding=patch_embedding,
+            position_embedding_table=position_embedding_table,
+            ln_pre=ln_pre,
+            ln_post=ln_post,
+            layers=tuple(layers),
+            adapter_fc1=adapter_fc1,
+            adapter_fc2=adapter_fc2,
+            projection=projection,
+            allocated_bytes=allocated_tensor_bytes(device) - before,
+            mapped_host_bytes=sum(int(region.nbytes) for region in host_regions),
+            host_regions=tuple(host_regions),
         )
 
 

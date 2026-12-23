@@ -38,6 +38,7 @@ from ignition.preparation.scratch import GraphBufferPool, ScratchArena
 from ignition.preparation.tuning import RecordedPreparationSession, with_autotune_effort
 from ignition.progress import phase
 
+from hyperflare_recipes.components.collectives import DMA_PREFILL_TOKENS
 from hyperflare_recipes.components.grammar_delivery import attach_recipe_grammar_delivery
 from hyperflare_recipes.components.paged_batch import BatchInputs, Metadata, PreparedBatch
 from hyperflare_recipes.components.paged_generation import PreparedGeneration
@@ -91,6 +92,10 @@ class PreparationConfig(BasePreparationConfig):
         return self.image_concurrency > 0
 
     @property
+    def host_vision(self) -> bool:
+        return self.vision and self.parameters.host_vision
+
+    @property
     def dflash(self) -> bool:
         return self.parameters.speculation is not None
 
@@ -99,8 +104,9 @@ class PreparationConfig(BasePreparationConfig):
             raise TypeError("Muse-Glimmer PreparationConfig requires MuseGlimmerParameters")
         resolve_kv_dtype(self.kv_cache_dtype)
         if self.hosts is None:
-            if len(self.devices) != 1 or self.devices[0] < 0:
-                raise ValueError("Local Glimmer preparation requires one GPU")
+            if (len(self.devices) not in (1, 2) or min(self.devices) < 0
+                    or len(set(self.devices)) != len(self.devices)):
+                raise ValueError("Local Glimmer preparation requires one or two distinct GPUs; one GPU per host for distributed runs")
         elif len(self.hosts) != 2 or len(self.devices) != 2 or min(self.devices) < 0:
             raise ValueError("Distributed Glimmer preparation requires two hosts with one GPU each")
         validate_host_topology(self.roce_ring, self.roce_chain, self.hosts)
@@ -175,6 +181,21 @@ def prepare_rank(snapshot, config: PreparationConfig, *, rank: int, group, progr
     torch.cuda.set_device(device)
     kv_dtype = resolve_kv_dtype(config.kv_cache_dtype)
     kv_dtype_name = str(kv_dtype).removeprefix("torch.")
+    host_regions: list[object] = []
+    host_allocate = None
+    if config.host_vision:
+        if core_storage is not None:
+            def host_allocate(name, shape, dtype):
+                region = core_storage.host_allocate(name, shape, dtype)
+                host_regions.append(region)
+                return region
+        else:
+            from ignition.preparation.storage_views import MappedHostAllocation
+
+            def host_allocate(name, shape, dtype):
+                region = MappedHostAllocation(tuple(shape), dtype, device, write_combined=False)
+                host_regions.append(region)
+                return region
     draft_snapshot = None
     if config.dflash:
         from hyperflare_recipes.components.draft_snapshot import resolve_draft_snapshot
@@ -211,6 +232,7 @@ def prepare_rank(snapshot, config: PreparationConfig, *, rank: int, group, progr
         core_storage=core_storage,
         draft_snapshot=draft_snapshot,
         vision=config.vision,
+        host_allocator=host_allocate,
     )
     del manifest
     release_unused()
@@ -257,27 +279,100 @@ def prepare_rank(snapshot, config: PreparationConfig, *, rank: int, group, progr
             requests, config, completion, frame=frame, shard=shard
         )
         coordinator = CollectivePreparation(group) if group is not None else None
-        collective = None
+        collective = prefill_collective = vocabulary_collective = embedding_collective = None
+        shortlist_collective = target_topk_collective = logprob_collective = None
         if coordinator is not None:
-            if not coordinator.spans_hosts:
-                raise ValueError("TP2 Glimmer preparation requires two hosts")
             local_vocab = weights.config.vocabulary_partition(shard)[2]
-            local_hidden = weights.config.hidden // world_size
-            collective = create_roce_runtime(
-                group, device,
-                max_tokens=max(slots, config.decode_tokens, draft_rows),
-                pipe_tokens=tokens,
-                hidden_size=weights.config.hidden,
-                gather_bytes=2 * max(
-                    max(slots, config.decode_samples, draft_rows) * local_vocab,
-                    # RoCE gathers the full BF16 prefill matrix in one transfer.
-                    tokens * local_hidden,
-                ),
-                core_storage=core_storage,
-                ring=config.roce_ring,
-                ring_open=config.roce_chain,
-            )
-        prefill_collective = vocabulary_collective = embedding_collective = collective
+            if coordinator.spans_hosts:
+                local_hidden = weights.config.hidden // world_size
+                collective = create_roce_runtime(
+                    group, device,
+                    max_tokens=max(slots, config.decode_tokens, draft_rows),
+                    pipe_tokens=tokens,
+                    hidden_size=weights.config.hidden,
+                    gather_bytes=2 * max(
+                        max(slots, config.decode_samples, draft_rows) * local_vocab,
+                        # RoCE gathers the full BF16 prefill matrix in one transfer.
+                        tokens * local_hidden,
+                    ),
+                    core_storage=core_storage,
+                    ring=config.roce_ring,
+                    ring_open=config.roce_chain,
+                )
+                prefill_collective = vocabulary_collective = embedding_collective = collective
+                shortlist_collective = target_topk_collective = logprob_collective = collective
+            else:
+                from hyperflare_recipes.components.collectives import (
+                    create_all_gather_runtime,
+                    create_all_reduce_runtime,
+                    create_prefill_dma_all_reduce_runtime,
+                )
+                from hyperflare_recipes.components.vocabulary_logprobs import _SUMMARY as LOGPROB_SUMMARY
+                from hyperflare_recipes.components.vocabulary_topk import (
+                    bounded_vocabulary_top_k,
+                    topk_packet_bf16_cols,
+                )
+
+                ipc = None if core_storage is None else core_storage.peer_storage
+                collective = create_all_reduce_runtime(
+                    group,
+                    device,
+                    max_tokens=tokens,
+                    hidden_size=weights.config.hidden,
+                    ipc=ipc,
+                )
+                prefill_collective = collective
+                if config.prefill_chunk_size >= DMA_PREFILL_TOKENS:
+                    dma_collective = create_prefill_dma_all_reduce_runtime(
+                        group,
+                        device,
+                        max_tokens=config.prefill_chunk_size,
+                        hidden_size=weights.config.hidden,
+                        ipc=ipc,
+                        async_transfer_enabled=False,
+                    )
+                    if dma_collective is not None:
+                        prefill_collective = dma_collective
+                vocabulary_collective = create_all_gather_runtime(
+                    group,
+                    device,
+                    max_rows=config.decode_samples,
+                    columns=local_vocab * world_size,
+                    ipc=ipc,
+                )
+                embedding_collective = create_all_gather_runtime(
+                    group,
+                    device,
+                    max_rows=tokens,
+                    columns=weights.config.hidden,
+                    ipc=ipc,
+                )
+                if config.dflash:
+                    top_k = bounded_vocabulary_top_k(RECIPE.sampling_defaults, capacity=64)
+                    selector_top_k = weights.config.draft.text["dflash_config"]["selector_top_k"]
+                    shortlist_cols = ((selector_top_k * 4 + 63) // 64) * 64
+                    topk_cols = topk_packet_bf16_cols(top_k)
+                    shortlist_collective = create_all_gather_runtime(
+                        group,
+                        device,
+                        max_rows=tokens,
+                        columns=shortlist_cols * world_size,
+                        ipc=ipc,
+                    )
+                    target_topk_collective = create_all_gather_runtime(
+                        group,
+                        device,
+                        max_rows=tokens,
+                        columns=topk_cols * world_size,
+                        ipc=ipc,
+                    )
+                    logprob_collective = create_all_gather_runtime(
+                        group,
+                        device,
+                        max_rows=tokens,
+                        columns=LOGPROB_SUMMARY * 2 * world_size,
+                        ipc=ipc,
+                    )
         identity = hashlib.sha256(
             json.dumps(
                 dict(
@@ -289,6 +384,7 @@ def prepare_rank(snapshot, config: PreparationConfig, *, rank: int, group, progr
                     vision=weights.config.vision if config.vision else None,
                     kv_dtype=kv_dtype_name,
                     world_size=world_size,
+                    **({"host_vision": True} if config.host_vision else {}),
                     contract="muse-glimmer.multimodal.v1" if config.vision else "muse-glimmer.text.v1",
                 ),
                 sort_keys=True,
@@ -386,6 +482,10 @@ def prepare_rank(snapshot, config: PreparationConfig, *, rank: int, group, progr
                 runtime=collective,
                 vocabulary_runtime=vocabulary_collective,
                 embedding_runtime=embedding_collective,
+                shortlist_runtime=shortlist_collective,
+                target_topk_runtime=target_topk_collective,
+                logprob_runtime=logprob_collective,
+                result_runtime=embedding_collective,
                 coordinator=coordinator,
                 verification_width=max(config.speculative_widths),
                 block_size=weights.config.draft.block_size,
@@ -442,7 +542,11 @@ def prepare_rank(snapshot, config: PreparationConfig, *, rank: int, group, progr
                         m,
                         pool,
                         mode=mode,
-                        runtime=prefill_collective if mode == "prefill" else collective,
+                        runtime=(
+                            prefill_collective
+                            if mode == "prefill" and capacity >= DMA_PREFILL_TOKENS
+                            else collective
+                        ),
                         embedding_runtime=embedding_collective,
                         vocabulary_runtime=vocabulary_collective,
                         coordinator=coordinator,
@@ -665,12 +769,13 @@ def prepare_rank(snapshot, config: PreparationConfig, *, rank: int, group, progr
     )
     free, total = torch.cuda.mem_get_info(device)
     p_bytes = page_bytes(weights.config, shard, kv_dtype=kv_dtype)
+    vision_host_bytes = 0 if weights.vision is None else int(getattr(weights.vision, "mapped_host_bytes", 0))
     memory = dict(
         rank=rank,
         world_size=world_size,
         device=config.devices[rank],
         weights_bytes=weights.allocated_bytes,
-        mapped_host_bytes=0,
+        mapped_host_bytes=vision_host_bytes,
         offloaded_bytes=0,
         continuation_bytes=pool.backing.nbytes,
         state_rows=state_rows,
@@ -711,7 +816,11 @@ def prepare_rank(snapshot, config: PreparationConfig, *, rank: int, group, progr
             speculative_round_shapes=config.speculative_round_shapes,
             speculative_graph_budget=config.speculative_graph_budget,
         )
-    channels = (collective,)
+    channels = (
+        (collective,)
+        if prefill_collective is None or prefill_collective is collective
+        else (collective, prefill_collective)
+    )
     disposable = [
         prefill_storage,
         decode_storage,
@@ -781,8 +890,9 @@ def prepare_rank(snapshot, config: PreparationConfig, *, rank: int, group, progr
             graph_buffers,
             private_buffers,
             speculation,
+            *host_regions,
         ),
-        close_resources=tuple(c for c in (*channels, scoring) if c is not None),
+        close_resources=tuple(c for c in (*channels, scoring) if c is not None) + tuple(host_regions),
     )
 
 
