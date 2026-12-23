@@ -105,8 +105,8 @@ class MuseGlimmerParameters(RecipeParameters):
         scope=ParameterScope.DEPLOYMENT,
         default_label="GPU vision weights",
         help="keep the BF16 vision tower, adapter, and projection in mapped host memory"
-             " (~3.6 GiB) to free VRAM for KV cache; the default keeps native quantized"
-             " vision weights on the GPU",
+             " (~3.6 GiB) and stage each layer into transient VRAM during execution to free"
+             " VRAM for KV cache; the default keeps native quantized vision weights on the GPU",
         status_label=lambda v: "host-mapped vision" if v else None,
     )
 

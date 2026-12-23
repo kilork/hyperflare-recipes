@@ -432,3 +432,53 @@ def test_native_1m_context_planning_caps_32gb_and_serves_96gb(tmp_path):
     assert plan_96g_bf16.fits
     assert plan_96g_bf16.declared_context == 1_048_576
     assert plan_96g_bf16.context == 1_048_576
+
+
+def test_host_vision_staging_maps_layer_and_tail_weights():
+    from types import SimpleNamespace
+    from hyperflare_recipes.recipes.muse_glimmer.vision import PreparedVision
+
+    device = torch.device("cpu")
+
+    def weight(shape):
+        return torch.zeros(shape, dtype=torch.bfloat16, device=device)
+
+    layers = [
+        SimpleNamespace(
+            qkv_weight=weight((12, 4)),
+            proj_weight=weight((4, 4)),
+            fc1_weight=weight((8, 4)),
+            fc2_weight=weight((4, 8)),
+        ),
+        SimpleNamespace(
+            qkv_weight=weight((12, 4)),
+            proj_weight=weight((4, 4)),
+            fc1_weight=weight((8, 4)),
+            fc2_weight=weight((4, 8)),
+        ),
+    ]
+    weights = SimpleNamespace(
+        layers=layers,
+        patch_embedding=weight((4, 3)),
+        adapter_fc1=weight((6, 4)),
+        adapter_fc2=weight((4, 6)),
+        projection=weight((5, 4)),
+    )
+    encoder = PreparedVision.__new__(PreparedVision)
+    layer_sources, resident_sources, tail_sources, example_weight = encoder._prepare_staging(
+        weights, device
+    )
+    assert len(layer_sources) == len(layers)
+    assert all(
+        set(sources) == {"qkv_weight", "proj_weight", "fc1_weight", "fc2_weight"}
+        for sources in layer_sources
+    )
+    assert set(resident_sources) == {"patch_embedding"}
+    assert set(tail_sources) == {"adapter_fc1", "adapter_fc2", "projection"}
+    for sources in (layer_sources[0], resident_sources, tail_sources):
+        for source in sources.values():
+            example = example_weight(source)
+            assert example.shape == source.shape
+            assert example.dtype == source.dtype
+            assert example.device == source.device
+            assert example.is_contiguous()

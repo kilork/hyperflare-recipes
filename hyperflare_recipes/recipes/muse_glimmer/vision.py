@@ -6,6 +6,9 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
+from contextlib import nullcontext
+from copy import copy
 from dataclasses import dataclass
 
 import torch
@@ -13,13 +16,15 @@ import torch.nn.functional as F
 from b12x.preparation import PreparationSession
 
 from hyperflare_recipes.components.linear import prepare_projection
+from hyperflare_recipes.components.vision_staging import stage_copies
 from hyperflare_recipes.components.varlen_attention import PreparedVarlenAttention
 from hyperflare_recipes.components.weights import DirectWeightLoader
 from ignition.components.vision_delivery import PreparedFeaturePublication
 from ignition.preparation.persistent import allocated_tensor_bytes, persistent_cat, persistent_copy
 from ignition.preparation.rebuild_manifest import weight_container
 from ignition.preparation.scratch import ScratchArena
-from ignition.preparation.tensor_metadata import record_numeric_tensor
+from ignition.preparation.tensor_metadata import NumericStorage, record_numeric_tensor
+from ignition.preparation.tuning import register_finalizer
 
 PATCH_CAPACITIES = (1024, 4096, 16384)
 PIXEL_WIDTH = 1176
@@ -623,6 +628,12 @@ def _apply_vision_rope(
     )
 
 
+def _projection_with(projection, weight):
+    rebound = copy(projection)
+    rebound.weight = weight
+    return rebound
+
+
 class _VisionEncoderLayer(torch.nn.Module):
     def __init__(
         self,
@@ -634,15 +645,17 @@ class _VisionEncoderLayer(torch.nn.Module):
         session: PreparationSession,
         workspace: ScratchArena,
         name: str,
+        example_weights: Mapping[str, torch.Tensor] | None = None,
     ) -> None:
         super().__init__()
         self.norm1_weight, self.norm1_bias = weights.norm1
         self.norm2_weight, self.norm2_bias = weights.norm2
         self.eps = eps
         self.attention = attention
+        example_weights = {} if example_weights is None else example_weights
         self.qkv = prepare_projection(
             scratch.hidden,
-            weights.qkv_weight,
+            example_weights.get("qkv_weight", weights.qkv_weight),
             scratch.qkv,
             session=session,
             name=name + ".attn.qkv",
@@ -652,7 +665,7 @@ class _VisionEncoderLayer(torch.nn.Module):
         ).functional(session=session)
         self.proj = prepare_projection(
             scratch.attended,
-            weights.proj_weight,
+            example_weights.get("proj_weight", weights.proj_weight),
             scratch.projected,
             session=session,
             name=name + ".attn.proj",
@@ -662,7 +675,7 @@ class _VisionEncoderLayer(torch.nn.Module):
         ).functional(session=session)
         self.fc1 = prepare_projection(
             scratch.hidden,
-            weights.fc1_weight,
+            example_weights.get("fc1_weight", weights.fc1_weight),
             scratch.intermediate,
             session=session,
             name=name + ".mlp.fc1",
@@ -672,7 +685,7 @@ class _VisionEncoderLayer(torch.nn.Module):
         ).functional(session=session)
         self.fc2 = prepare_projection(
             scratch.intermediate,
-            weights.fc2_weight,
+            example_weights.get("fc2_weight", weights.fc2_weight),
             scratch.projected,
             session=session,
             name=name + ".mlp.fc2",
@@ -687,14 +700,22 @@ class _VisionEncoderLayer(torch.nn.Module):
         cu_seqlens: torch.Tensor,
         cos: torch.Tensor,
         sin: torch.Tensor,
+        *,
+        staged_weights: Mapping[str, torch.Tensor] | None = None,
     ) -> torch.Tensor:
         normed = F.layer_norm(hidden, (VISION_HIDDEN,), self.norm1_weight, self.norm1_bias, self.eps)
-        qkv = self.qkv(normed).view(-1, 3, VISION_HEADS, VISION_HEAD_DIM)
+        weights = {} if staged_weights is None else staged_weights
+        qkv = self.qkv(normed, weight=weights.get("qkv_weight")).view(-1, 3, VISION_HEADS, VISION_HEAD_DIM)
         q, k = _apply_vision_rope(qkv[:, 0], qkv[:, 1], cos, sin)
         attended = self.attention(q.contiguous(), k.contiguous(), qkv[:, 2].contiguous(), cu_seqlens)
-        hidden = hidden + self.proj(attended.reshape(-1, VISION_HIDDEN))
+        hidden = hidden + self.proj(
+            attended.reshape(-1, VISION_HIDDEN), weight=weights.get("proj_weight")
+        )
         normed = F.layer_norm(hidden, (VISION_HIDDEN,), self.norm2_weight, self.norm2_bias, self.eps)
-        hidden = hidden + self.fc2(F.gelu(self.fc1(normed)))
+        hidden = hidden + self.fc2(
+            F.gelu(self.fc1(normed, weight=weights.get("fc1_weight"))),
+            weight=weights.get("fc2_weight"),
+        )
         return hidden
 
 
@@ -710,6 +731,8 @@ class PreparedVision:
         session: PreparationSession,
         workspace: ScratchArena,
         name: str = "vision",
+        stage_weights: bool = False,
+        kernel_copy: bool = True,
     ) -> None:
         self.weights = weights
         self.scratch = scratch
@@ -717,21 +740,24 @@ class PreparedVision:
         self.capacity = scratch.patches.shape[0]
         self.max_windows = window_capacity(self.capacity, 1)
         device = scratch.patches.device
+        self.staged = bool(stage_weights)
+        self.kernel_copy = bool(kernel_copy)
+        self._example_slab = None
+        if self.staged:
+            self.layer_sources, self.resident_sources, self.tail_sources, example_weight = (
+                self._prepare_staging(weights, device)
+            )
+        else:
+            self.layer_sources = self.resident_sources = self.tail_sources = None
+
+            def example_weight(tensor):
+                return tensor
 
         spatial_dim = VISION_HEAD_DIM // 2
         inv_freq = 1.0 / (
             weights.rope_theta ** (torch.arange(0, spatial_dim, 2, dtype=torch.float32, device=device) / spatial_dim)
         )
         self.inv_freq = persistent_copy(inv_freq)
-
-        self.patch_embedding = prepare_projection(
-            scratch.patches,
-            weights.patch_embedding,
-            scratch.hidden,
-            session=session,
-            name=name + ".patch_embedding",
-            workspace=workspace,
-        ).functional(session=session)
 
         attentions = {}
         if "window_attention" in weights.layer_types:
@@ -759,42 +785,103 @@ class PreparedVision:
                 max_seqlen=self.capacity,
             ).functional(session=session)
 
-        self.layers = [
-            _VisionEncoderLayer(
-                layer_weights,
-                scratch,
-                attentions[kind],
-                weights.layer_norm_eps,
+        with NumericStorage() if self.staged else nullcontext():
+            self.patch_embedding = prepare_projection(
+                scratch.patches,
+                example_weight(weights.patch_embedding),
+                scratch.hidden,
                 session=session,
+                name=name + ".patch_embedding",
                 workspace=workspace,
-                name=f"{name}.layers.{index}",
-            )
-            for index, (layer_weights, kind) in enumerate(zip(weights.layers, weights.layer_types, strict=True))
+            ).functional(session=session)
+            self.layers = [
+                _VisionEncoderLayer(
+                    layer_weights,
+                    scratch,
+                    attentions[kind],
+                    weights.layer_norm_eps,
+                    session=session,
+                    workspace=workspace,
+                    name=f"{name}.layers.{index}",
+                    example_weights=(
+                        None if not self.staged
+                        else {
+                            key: example_weight(source)
+                            for key, source in self.layer_sources[index].items()
+                        }
+                    ),
+                )
+                for index, (layer_weights, kind) in enumerate(zip(weights.layers, weights.layer_types, strict=True))
+            ]
+            self.adapter_fc1 = prepare_projection(
+                scratch.merged,
+                example_weight(weights.adapter_fc1),
+                scratch.adapter_intermediate,
+                session=session,
+                name=name + ".adapter.fc1",
+                workspace=workspace,
+            ).functional(session=session)
+            self.adapter_fc2 = prepare_projection(
+                scratch.adapter_intermediate,
+                example_weight(weights.adapter_fc2),
+                scratch.adapted,
+                session=session,
+                name=name + ".adapter.fc2",
+                workspace=workspace,
+            ).functional(session=session)
+            self.projection = prepare_projection(
+                scratch.adapted,
+                example_weight(weights.projection),
+                scratch.output,
+                session=session,
+                name=name + ".projection",
+                workspace=workspace,
+            ).functional(session=session)
+        if self.staged:
+            register_finalizer(session, self._release_examples)
+
+    def _prepare_staging(self, weights: VisionWeights, device: torch.device):
+        layer_sources = tuple(
+            {
+                key: getattr(layer, key)
+                for key in ("qkv_weight", "proj_weight", "fc1_weight", "fc2_weight")
+            }
+            for layer in weights.layers
+        )
+        resident_sources = {"patch_embedding": weights.patch_embedding}
+        tail_sources = {
+            "adapter_fc1": weights.adapter_fc1,
+            "adapter_fc2": weights.adapter_fc2,
+            "projection": weights.projection,
+        }
+        tensors = [
+            *(tensor for sources in layer_sources for tensor in sources.values()),
+            *resident_sources.values(),
+            *tail_sources.values(),
         ]
-        self.adapter_fc1 = prepare_projection(
-            scratch.merged,
-            weights.adapter_fc1,
-            scratch.adapter_intermediate,
-            session=session,
-            name=name + ".adapter.fc1",
-            workspace=workspace,
-        ).functional(session=session)
-        self.adapter_fc2 = prepare_projection(
-            scratch.adapter_intermediate,
-            weights.adapter_fc2,
-            scratch.adapted,
-            session=session,
-            name=name + ".adapter.fc2",
-            workspace=workspace,
-        ).functional(session=session)
-        self.projection = prepare_projection(
-            scratch.adapted,
-            weights.projection,
-            scratch.output,
-            session=session,
-            name=name + ".projection",
-            workspace=workspace,
-        ).functional(session=session)
+        for tensor in tensors:
+            if (not isinstance(tensor, torch.Tensor) or tensor.device != device
+                    or tensor.dtype != torch.bfloat16 or not tensor.is_contiguous()):
+                raise ValueError("host-vision staging requires contiguous BF16 vision weights on the rank device")
+        slab = torch.empty((max(tensor.numel() for tensor in tensors),), dtype=torch.bfloat16, device=device)
+        self._example_slab = slab
+
+        def example_weight(tensor):
+            return slab[: tensor.numel()].view(tensor.shape)
+
+        return layer_sources, resident_sources, tail_sources, example_weight
+
+    def _release_examples(self):
+        self.patch_embedding = _projection_with(self.patch_embedding, None)
+        for layer in self.layers:
+            layer.qkv = _projection_with(layer.qkv, None)
+            layer.proj = _projection_with(layer.proj, None)
+            layer.fc1 = _projection_with(layer.fc1, None)
+            layer.fc2 = _projection_with(layer.fc2, None)
+        self.adapter_fc1 = _projection_with(self.adapter_fc1, None)
+        self.adapter_fc2 = _projection_with(self.adapter_fc2, None)
+        self.projection = _projection_with(self.projection, None)
+        self._example_slab = None
 
     def _rotary_embeddings(self, positions: torch.Tensor, dtype: torch.dtype) -> tuple[torch.Tensor, torch.Tensor]:
         # Transformers MuseGlimmer flips (row, col) -> (col, row) and adds 1 before axial RoPE.
@@ -819,7 +906,11 @@ class PreparedVision:
         grid_h = torch.where(live, positions[:, 0], 0).amax() + 1
         grid_w = torch.where(live, positions[:, 1], 0).amax() + 1
 
-        embeddings = self.patch_embedding(patches)
+        if self.staged:
+            staged = stage_copies(patches, self.resident_sources, kernel_copy=self.kernel_copy)
+            embeddings = self.patch_embedding(patches, weight=staged["patch_embedding"])
+        else:
+            embeddings = self.patch_embedding(patches)
         pos_embeds = bilinear_position_embeddings(
             w.position_embedding_table, positions, live, grid_h, grid_w
         )
@@ -835,16 +926,34 @@ class PreparedVision:
         hidden = hidden[perm]
         cos, sin = self._rotary_embeddings(positions[perm], hidden.dtype)
         cu_map = {"window_attention": cu_window, "full_attention": cu_seqlens}
-        for kind, layer in zip(w.layer_types, self.layers, strict=True):
-            hidden = layer(hidden, cu_map[kind], cos, sin)
+        for index, (kind, layer) in enumerate(zip(w.layer_types, self.layers, strict=True)):
+            if self.staged:
+                staged = stage_copies(hidden, self.layer_sources[index], kernel_copy=self.kernel_copy)
+                hidden = layer(hidden, cu_map[kind], cos, sin, staged_weights=staged)
+            else:
+                hidden = layer(hidden, cu_map[kind], cos, sin)
 
         # Inv_perm restores Helios PatchMerge's 2x2 spatial-block order (bh, bw, 2, 2).
         restored = F.layer_norm(hidden[inv_perm], (VISION_HIDDEN,), w.ln_post[0], w.ln_post[1], w.layer_norm_eps)
         merged = restored.view(self.capacity // 4, 4, VISION_HIDDEN).permute(0, 2, 1).reshape(
             self.capacity // 4, MERGED_HIDDEN
         ).contiguous()
-        adapted = F.gelu(self.adapter_fc2(F.gelu(self.adapter_fc1(merged))))
-        projected = self.projection(adapted)
+        if self.staged:
+            staged = stage_copies(
+                merged, {"adapter_fc1": self.tail_sources["adapter_fc1"]}, kernel_copy=self.kernel_copy
+            )
+            first = F.gelu(self.adapter_fc1(merged, weight=staged["adapter_fc1"]))
+            staged = stage_copies(
+                first, {"adapter_fc2": self.tail_sources["adapter_fc2"]}, kernel_copy=self.kernel_copy
+            )
+            adapted = F.gelu(self.adapter_fc2(first, weight=staged["adapter_fc2"]))
+            staged = stage_copies(
+                adapted, {"projection": self.tail_sources["projection"]}, kernel_copy=self.kernel_copy
+            )
+            projected = self.projection(adapted, weight=staged["projection"])
+        else:
+            adapted = F.gelu(self.adapter_fc2(F.gelu(self.adapter_fc1(merged))))
+            projected = self.projection(adapted)
         # Weightless perception_emb_norm matches MuseGlimmerModel.get_image_features.
         normed = projected.float() * torch.rsqrt(projected.float().pow(2).mean(dim=-1, keepdim=True) + PERCEPTION_NORM_EPS)
         return normed.to(projected.dtype)

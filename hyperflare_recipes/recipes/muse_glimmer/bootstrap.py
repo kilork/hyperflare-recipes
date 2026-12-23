@@ -611,6 +611,7 @@ def prepare_rank(snapshot, config: PreparationConfig, *, rank: int, group, progr
                     session=session,
                     workspace=arena,
                     name=name,
+                    stage_weights=config.host_vision,
                 )
                 add(
                     name,

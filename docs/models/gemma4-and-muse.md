@@ -73,8 +73,9 @@
   Pass `--host-vision` to dequantize the vision tower, adapter, and projection
   to BF16 in mapped host memory (`3.58 GiB` per rank) instead of keeping the
   native MXFP8/W4A16_NVFP4 weights on the GPU; this frees about `1.61 GiB` of
-  device memory for KV pages at the cost of host-memory vision matmuls and
-  requires the vision encoder (`--host-vision` cannot accompany
+  device memory for KV pages. Captured vision graphs stage each layer's BF16
+  weights into transient VRAM before its matmuls, avoiding direct host-memory
+  GEMM reads. It requires the vision encoder (`--host-vision` cannot accompany
   `--language-model-only`). The default remains GPU-resident quantized vision
   weights.
 - **Speculation (`meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant@29586efd`):**
