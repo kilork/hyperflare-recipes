@@ -21,7 +21,7 @@ from hyperflare_recipes.components.vision_staging import stage_copies
 from hyperflare_recipes.components.varlen_attention import PreparedVarlenAttention
 from hyperflare_recipes.components.weights import DirectWeightLoader
 from ignition.components.vision_delivery import PreparedFeaturePublication
-from ignition.preparation.persistent import allocated_tensor_bytes, persistent_cat, persistent_copy
+from ignition.preparation.persistent import allocated_tensor_bytes, persistent_cat, persistent_copy, persistent_empty
 from ignition.preparation.rebuild_manifest import weight_container
 from ignition.preparation.scratch import ScratchArena
 from ignition.preparation.tensor_metadata import NumericStorage, record_numeric_tensor
@@ -607,11 +607,27 @@ class VisionWeights:
                 record_numeric_tensor(out)
                 return out
 
-            def resident_tensor(name, *, temporary=False):
+            def resident_tensor(name):
                 source = loader._sources[name]
                 if source.ndim != 1 or source.dtype not in (torch.bfloat16, torch.float32):
                     raise ValueError(f"{name}: host vision expects a 1D plain BF16/FP32 tensor")
-                return loader.load_tensor(name, dtype=torch.bfloat16, temporary=temporary)
+                return loader.load_tensor(name, dtype=torch.bfloat16)
+
+            def fused_biases(prefixes):
+                sizes = []
+                for prefix in prefixes:
+                    source = loader._sources[prefix + ".bias"]
+                    if source.ndim != 1 or source.dtype not in (torch.bfloat16, torch.float32):
+                        raise ValueError(f"{prefix}.bias: host vision expects a 1D plain BF16/FP32 tensor")
+                    sizes.append(source.numel())
+                output = persistent_empty((sum(sizes),), torch.bfloat16, device)
+                offset = 0
+                for prefix, size in zip(prefixes, sizes, strict=True):
+                    loader._copy(output.narrow(0, offset, size), loader._sources[prefix + ".bias"])
+                    offset += size
+                loader._session.flush()
+                record_numeric_tensor(output)
+                return output
 
             def scale_name(prefix, fmt):
                 if fmt == "mxfp8":
@@ -686,10 +702,7 @@ class VisionWeights:
                     offset += part.shape[0]
                 record_numeric_tensor(weight)
                 del parts
-                bias = persistent_cat([
-                    resident_tensor(prefix + ".bias", temporary=True) for prefix in prefixes
-                ])
-                record_numeric_tensor(bias)
+                bias = fused_biases(prefixes)
                 return weight, bias
 
             ln_pre = norm_pair(TOWER_PREFIX + "ln_pre")
