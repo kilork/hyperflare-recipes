@@ -43,13 +43,20 @@
 
 - **Checkpoint and topology:** `meta-models/Muse-Glimmer-1.5-30B-NVFP4@10be8b0a`
   (16.2 GiB stored / 19.8 GiB resident with vision + DFlash2 + BF16 embeddings),
-  qualified at TP1 on SM120 with FP8 KV, vision, and DFlash2 on exported cores
-  via `flare run --verify-weights`, and at single-host TP2 (`--gpus 0,1`) with
-  `--host-vision` on the same stack using a runtime that includes the separate
+  qualified at TP1 on SM120 with FP8 KV, vision, and DFlash2 on the exported
+  core `gb203-tp1-202612241224` via `flare run` (`1,597,440` KV tokens at the
+  31G limit; 19.50 s for 20 local Keycloak screenshots), and at single-host TP2
+  (`--gpus 0,1`) with `--host-vision` on the exported core
+  `gb203-tp2-202612241708` (`6,029,312` KV tokens; 23.30 s for the same
+  20-screenshot workload) using the single mapped-host slab and local-TP2
+  collectives in this PR, a runtime that includes the separate
   `NVIDIA/hyperflare-inference#1215` change for hosts with PCIe relaxed
-  ordering disabled; the default GPU-resident quantized vision path is not yet
-  qualified at TP2. `--native-dense-activations` is verified through live
-  uncompiled SM120 preparation plus CPU tests and `--language-model-only`
+  ordering disabled, and the isolated `local-inference-lab/flashinfer` main
+  commit `4c58f170` overlay required for the `include_tagged_storage` collective
+  signature (the base `flashinfer-python` 0.7.3 wheel lacks it; the TP1 export
+  used the base environment). The default GPU-resident quantized vision path is
+  not yet qualified at TP2. `--native-dense-activations` is verified through
+  live uncompiled SM120 preparation plus CPU tests and `--language-model-only`
   through `qualify/glimmer_text.py` text parity plus CPU planning tests
   (neither has been served through `flare run`), while two-host TP2
   (`ignition export --ranks 2` and `ignition join`) and

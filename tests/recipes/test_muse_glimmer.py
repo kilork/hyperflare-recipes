@@ -752,6 +752,72 @@ def test_host_allocator_fallback_and_local_channel_sizing(monkeypatch):
     assert bootstrap._unique_resources(a, b, a, None, c) == (a, b, c)
 
 
+def test_host_vision_formats_use_real_direct_weight_loader(tmp_path):
+    from types import SimpleNamespace
+    from hyperflare_recipes.components.weights import DirectWeightLoader
+    from hyperflare_recipes.recipes.muse_glimmer import vision
+
+    layers = {
+        "mxfp8": {"quant_algo": "MXFP8", "group_size": 32},
+        "nvfp4": {"quant_algo": "W4A16_NVFP4", "group_size": 16},
+    }
+    (tmp_path / "config.json").write_text(json.dumps({
+        "quantization_config": {
+            "quant_method": "modelopt",
+            "quant_algo": "MIXED_PRECISION",
+            "quantized_layers": layers,
+        },
+    }))
+    loader = DirectWeightLoader(
+        SimpleNamespace(snapshot=tmp_path, metadata_path=tmp_path), "cpu"
+    )
+    loader._sources["mxfp8.weight"] = torch.zeros((2, 32), dtype=torch.float8_e4m3fn)
+    loader._sources["nvfp4.weight"] = torch.zeros((2, 8), dtype=torch.uint8)
+    loader._sources["plain.weight"] = torch.zeros((2, 3), dtype=torch.bfloat16)
+    loader._sources["fp8.weight"] = torch.zeros((2, 3), dtype=torch.float8_e4m3fn)
+
+    assert vision._vision_weight_format(loader, "mxfp8") == ("mxfp8", (2, 32))
+    assert vision._vision_weight_format(loader, "nvfp4") == ("nvfp4", (2, 16))
+    assert vision._vision_weight_format(loader, "plain") == ("bfloat16", (2, 3))
+    with pytest.raises(ValueError, match="missing quantized_layers"):
+        vision._vision_weight_format(loader, "fp8")
+
+
+def test_prepared_vision_release_examples_clears_staged_weights():
+    from types import SimpleNamespace
+    from hyperflare_recipes.recipes.muse_glimmer.vision import PreparedVision
+
+    def projection():
+        return SimpleNamespace(weight=torch.ones(1))
+
+    encoder = PreparedVision.__new__(PreparedVision)
+    encoder.patch_embedding = projection()
+    encoder.adapter_fc1 = projection()
+    encoder.adapter_fc2 = projection()
+    encoder.projection = projection()
+    encoder.layers = [SimpleNamespace(
+        qkv=projection(), proj=projection(), fc1=projection(), fc2=projection(),
+    )]
+    encoder._example_slab = torch.ones(1)
+    encoder._release_examples()
+    assert encoder._example_slab is None
+    assert encoder.patch_embedding.weight is None
+    assert encoder.adapter_fc1.weight is None
+    assert encoder.adapter_fc2.weight is None
+    assert encoder.projection.weight is None
+    for key in ("qkv", "proj", "fc1", "fc2"):
+        assert getattr(encoder.layers[0], key).weight is None
+
+
+def test_mapped_host_allocation_real_signature_accepts_write_combined():
+    import inspect
+    from ignition.preparation.storage_views import MappedHostAllocation
+
+    parameter = inspect.signature(MappedHostAllocation).parameters.get("write_combined")
+    assert parameter is not None
+    assert parameter.kind is inspect.Parameter.KEYWORD_ONLY
+
+
 def test_muse_host_vision_rank_costs_and_integrated_rejection():
     from types import SimpleNamespace
     from ignition.errors import UsageError
