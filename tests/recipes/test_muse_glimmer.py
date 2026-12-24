@@ -602,6 +602,8 @@ def test_host_vision_loader_single_slab_mixed_formats(monkeypatch):
     plain(vision.ADAPTER_PREFIX + "fc2.weight", (3, 2), 9.0)
     plain(vision.PROJECTION_NAME + ".weight", (2, 3), 10.0)
 
+    load_calls = []
+
     class FakeLoader:
         def __init__(self):
             self._sources = sources
@@ -619,6 +621,7 @@ def test_host_vision_loader_single_slab_mixed_formats(monkeypatch):
             destination.copy_(source)
 
         def load_tensor(self, name, *, dtype=None, temporary=False):
+            load_calls.append((name, temporary))
             return self._sources[name].to(dtype=dtype).clone()
 
         def linear_format(self, prefix):
@@ -688,6 +691,9 @@ def test_host_vision_loader_single_slab_mixed_formats(monkeypatch):
     assert not (slab_ptr <= weights.layers[0].qkv_bias.data_ptr() < slab_end)
     recorded = {address for _, address, _, _ in numeric.entries.values()}
     assert weights.layers[0].qkv_bias.untyped_storage().data_ptr() in recorded
+    fused_biases = {f"{base}.attn.{role}_proj.bias" for role in ("q", "k", "v")}
+    assert fused_biases <= {name for name, temporary in load_calls if temporary}
+    assert not (fused_biases & {name for name, temporary in load_calls if not temporary})
 
     bad_sources = dict(sources)
     bad_sources[f"{base}.mlp.fc1.weight"] = torch.zeros(2, 8, dtype=torch.bfloat16)

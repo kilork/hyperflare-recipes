@@ -607,11 +607,11 @@ class VisionWeights:
                 record_numeric_tensor(out)
                 return out
 
-            def resident_tensor(name):
+            def resident_tensor(name, *, temporary=False):
                 source = loader._sources[name]
                 if source.ndim != 1 or source.dtype not in (torch.bfloat16, torch.float32):
                     raise ValueError(f"{name}: host vision expects a 1D plain BF16/FP32 tensor")
-                return loader.load_tensor(name, dtype=torch.bfloat16)
+                return loader.load_tensor(name, dtype=torch.bfloat16, temporary=temporary)
 
             def scale_name(prefix, fmt):
                 if fmt == "mxfp8":
@@ -686,7 +686,9 @@ class VisionWeights:
                     offset += part.shape[0]
                 record_numeric_tensor(weight)
                 del parts
-                bias = persistent_cat([resident_tensor(prefix + ".bias") for prefix in prefixes])
+                bias = persistent_cat([
+                    resident_tensor(prefix + ".bias", temporary=True) for prefix in prefixes
+                ])
                 record_numeric_tensor(bias)
                 return weight, bias
 
