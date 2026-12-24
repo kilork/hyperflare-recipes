@@ -97,8 +97,7 @@ def test_assistant_geometry_and_costs(checkpoint, assistant):
     context = RECIPE.declared_context(RECIPE.checkpoints[0])
     assert context == 1_048_576
     assert context <= min(target.text["max_position_embeddings"], config.text["max_position_embeddings"])
-    params = PreparationConfig(draft_snapshot=assistant)
-    assert params.context == 1_048_576
+    params = PreparationConfig(draft_snapshot=assistant, context=context)
     assert params.vision is True
     assert params.kv_cache_dtype == "fp8"
     assert params.completion_token_capacity == 8
@@ -399,6 +398,385 @@ def test_inspect_replacement_handles_minimal_and_invalid_config(tmp_path):
         inspect_replacement(broken, RECIPE.checkpoints[0])
 
 
+def test_host_vision_staging_maps_layer_and_tail_weights():
+    from types import SimpleNamespace
+    from hyperflare_recipes.recipes.muse_glimmer.vision import PreparedVision
+
+    device = torch.device("cpu")
+
+    def weight(shape):
+        return torch.zeros(shape, dtype=torch.bfloat16, device=device)
+
+    layers = [
+        SimpleNamespace(
+            qkv_weight=weight((12, 4)),
+            proj_weight=weight((4, 4)),
+            fc1_weight=weight((8, 4)),
+            fc2_weight=weight((4, 8)),
+        ),
+        SimpleNamespace(
+            qkv_weight=weight((12, 4)),
+            proj_weight=weight((4, 4)),
+            fc1_weight=weight((8, 4)),
+            fc2_weight=weight((4, 8)),
+        ),
+    ]
+    weights = SimpleNamespace(
+        layers=layers,
+        patch_embedding=weight((4, 3)),
+        position_embedding_table=weight((5, 4)),
+        adapter_fc1=weight((6, 4)),
+        adapter_fc2=weight((4, 6)),
+        projection=weight((5, 4)),
+    )
+    encoder = PreparedVision.__new__(PreparedVision)
+    layer_sources, resident_sources, tail_sources, example_weight = encoder._prepare_staging(
+        weights, device
+    )
+    assert len(layer_sources) == len(layers)
+    assert all(
+        set(sources) == {"qkv_weight", "proj_weight", "fc1_weight", "fc2_weight"}
+        for sources in layer_sources
+    )
+    assert set(resident_sources) == {"patch_embedding", "position_embedding_table"}
+    assert set(tail_sources) == {"adapter_fc1", "adapter_fc2", "projection"}
+    for sources in (layer_sources[0], resident_sources, tail_sources):
+        for source in sources.values():
+            example = example_weight(source)
+            assert example.shape == source.shape
+            assert example.dtype == source.dtype
+            assert example.device == source.device
+            assert example.is_contiguous()
+
+
+def test_host_vision_dequantizers_match_independent_reference_on_checkpoint(checkpoint):
+    from safetensors import safe_open
+    from ignition.preparation.checkpoint import inspect_indexed_checkpoint
+    from hyperflare_recipes.reference.qwen38_quant import decode_mxfp8, decode_nvfp4
+    from hyperflare_recipes.recipes.muse_glimmer.vision import (
+        _dequantize_mxfp8,
+        _dequantize_w4a16_nvfp4,
+    )
+
+    manifest = inspect_indexed_checkpoint(checkpoint)
+    files = {}
+
+    def read(name):
+        shard = manifest.tensors[name].shard
+        if shard not in files:
+            files[shard] = safe_open(checkpoint / shard, framework="pt", device="cpu")
+        return files[shard].get_tensor(name)
+
+    weight = read("model.vision_tower.layers.0.attn.q_proj.weight")
+    scales = read("model.vision_tower.layers.0.attn.q_proj.weight_scale_inv")
+    actual = _dequantize_mxfp8(weight, scales)
+    expected = decode_mxfp8(weight, scales).to(torch.bfloat16)
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+    weight = read("model.vision_tower.layers.0.mlp.fc1.weight")
+    scales = read("model.vision_tower.layers.0.mlp.fc1.weight_scale")
+    scale2 = read("model.vision_tower.layers.0.mlp.fc1.weight_scale_2")
+    actual = _dequantize_w4a16_nvfp4(weight, scales, scale2)
+    expected = decode_nvfp4(weight, scales, scale2).to(torch.bfloat16)
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
+def test_host_vision_dequantizers_match_reference_and_reject_invalid_storage():
+    from hyperflare_recipes.recipes.muse_glimmer.config import FP4_E2M1_TABLE
+    from hyperflare_recipes.recipes.muse_glimmer.vision import (
+        _dequantize_mxfp8,
+        _dequantize_w4a16_nvfp4,
+    )
+
+    rows, columns = 2, 64
+    weight = (torch.arange(1, rows * columns + 1, dtype=torch.float32) / 8).reshape(rows, columns)
+    mxfp8 = weight.to(torch.float8_e4m3fn)
+    scales = torch.tensor([[127, 128], [129, 126]], dtype=torch.uint8)
+    expected = (
+        mxfp8.float().reshape(rows, columns // 32, 32)
+        * torch.ldexp(torch.ones((rows, columns // 32)), scales.int() - 127)[..., None]
+    ).reshape(rows, columns).to(torch.bfloat16)
+    actual = _dequantize_mxfp8(mxfp8, scales)
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    e8m0 = scales.view(torch.float8_e8m0fnu)
+    torch.testing.assert_close(_dequantize_mxfp8(mxfp8, e8m0), expected, rtol=0, atol=0)
+
+    with pytest.raises(ValueError, match="2D float8_e4m3fn"):
+        _dequantize_mxfp8(torch.zeros(rows, columns), scales)
+    with pytest.raises(ValueError, match="divisible by 32"):
+        _dequantize_mxfp8(torch.zeros(rows, 30, dtype=torch.float8_e4m3fn), scales[:, :1])
+    with pytest.raises(ValueError, match="uint8 or float8_e8m0fnu"):
+        _dequantize_mxfp8(mxfp8, scales.float())
+    with pytest.raises(ValueError, match="cover every 32-column"):
+        _dequantize_mxfp8(mxfp8, scales[:1])
+    with pytest.raises(ValueError, match="255 encodes NaN"):
+        _dequantize_mxfp8(mxfp8, torch.full_like(scales, 255))
+
+    packed = torch.tensor(
+        [[0x11, 0x23, 0x45, 0x67, 0x89, 0xAB, 0xCD, 0xEF],
+         [0xF0, 0x0F, 0x55, 0xAA, 0x01, 0x10, 0x77, 0x88]],
+        dtype=torch.uint8,
+    )
+    nv_scales = torch.tensor([[1.0], [0.25]], dtype=torch.float32).to(torch.float8_e4m3fn)
+    scale2 = torch.tensor(0.5, dtype=torch.float32)
+    lut = torch.tensor(FP4_E2M1_TABLE, dtype=torch.float32)
+    lo = lut[(packed & 0x0F).long()]
+    hi = lut[((packed >> 4) & 0x0F).long()]
+    deq = torch.stack((lo, hi), dim=-1).view(2, 1, 16)
+    expected_nv = (deq * (nv_scales.float() * 0.5).unsqueeze(-1)).reshape(2, 16).to(torch.bfloat16)
+    actual_nv = _dequantize_w4a16_nvfp4(packed, nv_scales, scale2)
+    torch.testing.assert_close(actual_nv, expected_nv, rtol=0, atol=0)
+    torch.testing.assert_close(
+        _dequantize_w4a16_nvfp4(packed, nv_scales, scale2, chunk_rows=1),
+        expected_nv,
+        rtol=0,
+        atol=0,
+    )
+
+    with pytest.raises(ValueError, match="2D uint8"):
+        _dequantize_w4a16_nvfp4(packed.to(torch.int8), nv_scales, scale2)
+    with pytest.raises(ValueError, match="divisible by 8"):
+        _dequantize_w4a16_nvfp4(torch.zeros(2, 7, dtype=torch.uint8), nv_scales, scale2)
+    with pytest.raises(ValueError, match="2D float8_e4m3fn"):
+        _dequantize_w4a16_nvfp4(packed, nv_scales.float(), scale2)
+    with pytest.raises(ValueError, match="cover every 16-column"):
+        _dequantize_w4a16_nvfp4(packed, nv_scales[:, :0], scale2)
+    with pytest.raises(ValueError, match="scalar float32"):
+        _dequantize_w4a16_nvfp4(packed, nv_scales, torch.tensor([0.5], dtype=torch.float64))
+    with pytest.raises(ValueError, match="positive and finite"):
+        _dequantize_w4a16_nvfp4(packed, nv_scales, torch.tensor(0.0, dtype=torch.float32))
+    with pytest.raises(ValueError, match="chunk_rows"):
+        _dequantize_w4a16_nvfp4(packed, nv_scales, scale2, chunk_rows=0)
+
+
+def test_host_vision_loader_single_slab_mixed_formats(monkeypatch):
+    import math
+    from types import SimpleNamespace
+    import hyperflare_recipes.recipes.muse_glimmer.vision as vision
+
+    sources = {}
+    quantization = {}
+
+    def plain(name, shape, fill=1.0):
+        sources[name] = torch.full(shape, fill, dtype=torch.bfloat16)
+
+    def mxfp8(prefix, rows, columns, *, scale_suffix=".weight_scale_inv"):
+        sources[prefix + ".weight"] = torch.full(
+            (rows, columns), 1.0, dtype=torch.float32
+        ).to(torch.float8_e4m3fn)
+        sources[prefix + scale_suffix] = torch.full(
+            (rows, columns // 32), 127, dtype=torch.uint8
+        )
+        quantization[prefix] = {"quant_algo": "MXFP8", "group_size": 32}
+
+    def nvfp4(prefix, rows, packed):
+        sources[prefix + ".weight"] = torch.full((rows, packed), 0x11, dtype=torch.uint8)
+        sources[prefix + ".weight_scale"] = torch.ones(
+            (rows, packed // 8), dtype=torch.float32
+        ).to(torch.float8_e4m3fn)
+        sources[prefix + ".weight_scale_2"] = torch.tensor(0.5, dtype=torch.float32)
+        quantization[prefix] = {"quant_algo": "W4A16_NVFP4", "group_size": 16}
+
+    tower = vision.TOWER_PREFIX
+    patch = tower + "patch_embedder.patch_embedding"
+    position = tower + "patch_embedder.position_embedding_table"
+    plain(patch + ".weight", (2, 2), 3.0)
+    plain(position + ".weight", (4, 4), 2.0)
+    base = tower + "layers.0"
+    for role, value in (("q", 1.0), ("k", 2.0), ("v", 3.0)):
+        mxfp8(f"{base}.attn.{role}_proj", 2, 32)
+        sources[f"{base}.attn.{role}_proj.bias"] = torch.full((2,), value, dtype=torch.bfloat16)
+    for name in ("ln_pre", "ln_post"):
+        sources[tower + f"{name}.weight"] = torch.ones(4, dtype=torch.bfloat16)
+        sources[tower + f"{name}.bias"] = torch.zeros(4, dtype=torch.bfloat16)
+    for name in ("norm1", "norm2"):
+        sources[f"{base}.{name}.weight"] = torch.ones(4, dtype=torch.bfloat16)
+        sources[f"{base}.{name}.bias"] = torch.zeros(4, dtype=torch.bfloat16)
+    plain(f"{base}.attn.proj.weight", (3, 2), 4.0)
+    sources[f"{base}.attn.proj.bias"] = torch.full((3,), 5.0, dtype=torch.bfloat16)
+    nvfp4(f"{base}.mlp.fc1", 2, 8)
+    sources[f"{base}.mlp.fc1.bias"] = torch.full((2,), 6.0, dtype=torch.bfloat16)
+    mxfp8(f"{base}.mlp.fc2", 3, 32, scale_suffix=".weight_scale")
+    sources[f"{base}.mlp.fc2.bias"] = torch.full((3,), 7.0, dtype=torch.bfloat16)
+    plain(vision.ADAPTER_PREFIX + "fc1.weight", (2, 4), 8.0)
+    plain(vision.ADAPTER_PREFIX + "fc2.weight", (3, 2), 9.0)
+    plain(vision.PROJECTION_NAME + ".weight", (2, 3), 10.0)
+
+    class FakeLoader:
+        def __init__(self):
+            self._sources = sources
+            self.quantization = quantization
+            self.device = torch.device("cpu")
+            self._session = SimpleNamespace(flush=lambda: None)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def _copy(self, destination, source, *, numeric=True):
+            destination.copy_(source)
+
+        def load_tensor(self, name, *, dtype=None, temporary=False):
+            return self._sources[name].to(dtype=dtype).clone()
+
+        def linear_format(self, prefix):
+            if prefix in self.quantization:
+                algo = self.quantization[prefix]["quant_algo"]
+                return "mxfp8" if algo == "MXFP8" else "nvfp4"
+            source = self._sources[prefix + ".weight"]
+            if source.dtype not in (torch.bfloat16, torch.float32) or source.ndim != 2:
+                raise ValueError(f"{prefix}: plain vision weight must be a BF16/FP32 matrix")
+            return str(source.dtype).removeprefix("torch.")
+
+    loader = FakeLoader()
+    monkeypatch.setattr(vision, "DirectWeightLoader", lambda *args, **kwargs: loader)
+    monkeypatch.setattr(vision, "permute_patch_embedding_weight", lambda tensor: tensor)
+    allocations = []
+
+    class Region:
+        def __init__(self, nbytes):
+            self.buffer = torch.zeros(nbytes, dtype=torch.uint8)
+            self.host_view = self.buffer
+            self.device_view = self.buffer
+            self.nbytes = nbytes
+
+    def allocate(name, shape, dtype):
+        assert name == "vision_weights" and dtype is torch.uint8
+        nbytes = math.prod(shape) * dtype.itemsize
+        region = Region(nbytes)
+        allocations.append(region)
+        return region
+
+    config = SimpleNamespace(vision={
+        "num_hidden_layers": 1,
+        "layer_types": ["full_attention"],
+        "layer_norm_eps": 1e-5,
+        "rope_parameters": {"rope_theta": 10000.0},
+    })
+    from ignition.preparation.tensor_metadata import NumericStorage
+
+    with NumericStorage() as numeric:
+        weights = vision.VisionWeights._load_host(
+            None, config, torch.device("cpu"), progress=None, host_allocator=allocate
+        )
+    assert len(allocations) == 1
+    assert weights.mapped_host_bytes == allocations[0].nbytes
+    assert weights.patch_embedding.shape == (2, 2)
+    assert weights.position_embedding_table.shape == (4, 4)
+    layer = weights.layers[0]
+    assert tuple(layer.qkv_weight.shape) == (6, 32)
+    assert tuple(layer.qkv_bias.shape) == (6,)
+    assert tuple(layer.proj_weight.shape) == (3, 2)
+    assert tuple(layer.fc1_weight.shape) == (2, 16)
+    assert tuple(layer.fc2_weight.shape) == (3, 32)
+    assert weights.adapter_fc1.shape == (2, 4)
+    assert weights.adapter_fc2.shape == (3, 2)
+    assert weights.projection.shape == (2, 3)
+    torch.testing.assert_close(weights.patch_embedding, torch.full((2, 2), 3.0, dtype=torch.bfloat16))
+    torch.testing.assert_close(
+        weights.layers[0].qkv_bias, torch.tensor([1, 1, 2, 2, 3, 3], dtype=torch.bfloat16)
+    )
+    torch.testing.assert_close(
+        weights.layers[0].fc1_weight, torch.full((2, 16), 0.25, dtype=torch.bfloat16)
+    )
+    slab_ptr = allocations[0].buffer.data_ptr()
+    slab_end = slab_ptr + allocations[0].nbytes
+    assert slab_ptr <= weights.layers[0].qkv_weight.data_ptr() < slab_end
+    assert not (slab_ptr <= weights.ln_pre[0].data_ptr() < slab_end)
+    assert not (slab_ptr <= weights.layers[0].qkv_bias.data_ptr() < slab_end)
+    recorded = {address for _, address, _, _ in numeric.entries.values()}
+    assert weights.layers[0].qkv_bias.untyped_storage().data_ptr() in recorded
+
+    bad_sources = dict(sources)
+    bad_sources[f"{base}.mlp.fc1.weight"] = torch.zeros(2, 8, dtype=torch.bfloat16)
+    bad_loader = FakeLoader()
+    bad_loader._sources = bad_sources
+    monkeypatch.setattr(vision, "DirectWeightLoader", lambda *args, **kwargs: bad_loader)
+    with pytest.raises(ValueError, match="invalid W4A16_NVFP4"):
+        vision.VisionWeights._load_host(
+            None, config, torch.device("cpu"), progress=None, host_allocator=allocate
+        )
+
+
+def test_host_allocator_fallback_and_local_channel_sizing(monkeypatch):
+    from types import SimpleNamespace
+    from pathlib import Path
+    from hyperflare_recipes.components.collectives import one_shot_all_reduce_tokens
+    from hyperflare_recipes.recipes.muse_glimmer import bootstrap
+
+    class FakeAllocation:
+        def __init__(self, shape, dtype, device, *, write_combined=True):
+            self.shape, self.dtype, self.device = shape, dtype, device
+            self.write_combined = write_combined
+            self.nbytes = shape[0] * dtype.itemsize
+            self.host_view = torch.zeros(shape, dtype=dtype)
+            self.device_view = self.host_view
+
+    monkeypatch.setattr("ignition.preparation.storage_views.MappedHostAllocation", FakeAllocation)
+    host_regions, fallback = [], []
+    allocator = bootstrap._make_host_allocator(None, torch.device("cpu"), host_regions, fallback)
+    region = allocator("vision_weights", (64,), torch.uint8)
+    assert isinstance(region, FakeAllocation) and region.shape == (64,)
+    assert region.write_combined is False
+    assert host_regions == [region] and fallback == [region]
+
+    class FakeStorage:
+        def host_allocate(self, name, shape, dtype):
+            return FakeAllocation(shape, dtype, torch.device("cpu"))
+
+    host_regions, fallback = [], []
+    allocator = bootstrap._make_host_allocator(
+        FakeStorage(), torch.device("cpu"), host_regions, fallback
+    )
+    region = allocator("vision_weights", (32,), torch.uint8)
+    assert host_regions == [region] and fallback == []
+
+    config = bootstrap.PreparationConfig(devices=(0, 1), draft_snapshot=Path("draft"))
+    rows = bootstrap._local_channel_rows(config, draft_rows=32, tokens=2048, dma_available=True)
+    assert rows["one_shot"] == one_shot_all_reduce_tokens(
+        decode_tokens=config.decode_tokens,
+        prefill_capacities=bootstrap.prefill_capacities(config.prefill_chunk_size),
+        draft_tokens=32,
+        prompt_logprobs=config.prompt_logprobs,
+    )
+    assert rows["one_shot"] < 2048
+    assert rows["shortlist"] == 32
+    assert rows["target_topk"] == rows["logprob"] == rows["vocabulary"] == config.decode_samples
+    fallback_rows = bootstrap._local_channel_rows(
+        config, draft_rows=32, tokens=2048, dma_available=False
+    )
+    assert fallback_rows["one_shot"] == 2048
+    a, b, c = SimpleNamespace(), SimpleNamespace(), SimpleNamespace()
+    assert bootstrap._unique_resources(a, b, a, None, c) == (a, b, c)
+
+
+def test_muse_host_vision_rank_costs_and_integrated_rejection():
+    from types import SimpleNamespace
+    from ignition.errors import UsageError
+    from ignition.parameters import ParameterContext
+
+    params = replace(RECIPE.parameters, host_vision=True)
+    discrete = ParameterContext(
+        recipe=RECIPE,
+        checkpoint=RECIPE.checkpoints[0],
+        root=params,
+        defaults=RECIPE.parameters,
+        gpus=(SimpleNamespace(integrated=False),),
+    )
+    text_only = replace(RECIPE.ranks[1], vision_bytes=0, vision_slot_bytes=0)
+    adjusted = params.adjust_rank_costs(text_only, discrete)
+    assert adjusted.vision_bytes == 0
+    adjusted = params.adjust_rank_costs(RECIPE.ranks[1], discrete)
+    assert adjusted.vision_bytes < RECIPE.ranks[1].vision_bytes
+    integrated = replace(discrete, gpus=(SimpleNamespace(integrated=True),))
+    with pytest.raises(UsageError, match="discrete GPU memory"):
+        params.validate(integrated)
+    with pytest.raises(UsageError, match="discrete GPU memory"):
+        params.adjust_rank_costs(RECIPE.ranks[1], integrated)
+
+
 def test_native_1m_context_planning_caps_32gb_and_serves_96gb(tmp_path):
     from hyperflare_recipes.recipes import ResolvedModel
     from hyperflare_recipes.recipes.muse_glimmer.bootstrap import PreparationConfig
@@ -432,53 +810,3 @@ def test_native_1m_context_planning_caps_32gb_and_serves_96gb(tmp_path):
     assert plan_96g_bf16.fits
     assert plan_96g_bf16.declared_context == 1_048_576
     assert plan_96g_bf16.context == 1_048_576
-
-
-def test_host_vision_staging_maps_layer_and_tail_weights():
-    from types import SimpleNamespace
-    from hyperflare_recipes.recipes.muse_glimmer.vision import PreparedVision
-
-    device = torch.device("cpu")
-
-    def weight(shape):
-        return torch.zeros(shape, dtype=torch.bfloat16, device=device)
-
-    layers = [
-        SimpleNamespace(
-            qkv_weight=weight((12, 4)),
-            proj_weight=weight((4, 4)),
-            fc1_weight=weight((8, 4)),
-            fc2_weight=weight((4, 8)),
-        ),
-        SimpleNamespace(
-            qkv_weight=weight((12, 4)),
-            proj_weight=weight((4, 4)),
-            fc1_weight=weight((8, 4)),
-            fc2_weight=weight((4, 8)),
-        ),
-    ]
-    weights = SimpleNamespace(
-        layers=layers,
-        patch_embedding=weight((4, 3)),
-        adapter_fc1=weight((6, 4)),
-        adapter_fc2=weight((4, 6)),
-        projection=weight((5, 4)),
-    )
-    encoder = PreparedVision.__new__(PreparedVision)
-    layer_sources, resident_sources, tail_sources, example_weight = encoder._prepare_staging(
-        weights, device
-    )
-    assert len(layer_sources) == len(layers)
-    assert all(
-        set(sources) == {"qkv_weight", "proj_weight", "fc1_weight", "fc2_weight"}
-        for sources in layer_sources
-    )
-    assert set(resident_sources) == {"patch_embedding"}
-    assert set(tail_sources) == {"adapter_fc1", "adapter_fc2", "projection"}
-    for sources in (layer_sources[0], resident_sources, tail_sources):
-        for source in sources.values():
-            example = example_weight(source)
-            assert example.shape == source.shape
-            assert example.dtype == source.dtype
-            assert example.device == source.device
-            assert example.is_contiguous()

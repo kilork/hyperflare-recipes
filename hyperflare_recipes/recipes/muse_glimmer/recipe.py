@@ -70,6 +70,13 @@ _FP8_TO_BF16_COSTS = {
 }
 
 
+def _has_integrated_gpu(context: ParameterContext) -> bool:
+    return any(
+        bool(getattr(gpu, "integrated", False))
+        for gpu in (getattr(context, "gpus", ()) or ())
+    )
+
+
 def _glimmer_bf16_rank_costs(costs: Any, context: ParameterContext) -> tuple[int, int]:
     """Map declared FP8 rank costs to BF16 target KV costs while keeping draft KV FP8."""
     mapped = _FP8_TO_BF16_COSTS.get((costs.state_row_bytes, costs.page_bytes))
@@ -117,10 +124,21 @@ class MuseGlimmerParameters(RecipeParameters):
         super().validate(context)
         if self.host_vision and (self.vision is None or self.vision.language_model_only):
             raise UsageError("--host-vision requires the vision encoder and cannot be combined with --language-model-only")
+        if self._host_maps_vision() and _has_integrated_gpu(context):
+            raise UsageError(
+                "--host-vision requires discrete GPU memory; unified-memory GPUs do not gain capacity "
+                "when vision weights expand to host-mapped BF16"
+            )
 
     def adjust_rank_costs(self, costs: Any, context: ParameterContext) -> Any:
         if self._host_maps_vision():
-            costs = replace(costs, vision_bytes=_VISION_UPLOAD_BYTES)
+            if _has_integrated_gpu(context):
+                raise UsageError(
+                    "--host-vision requires discrete GPU memory; unified-memory GPUs do not gain capacity "
+                    "when vision weights expand to host-mapped BF16"
+                )
+            if getattr(costs, "vision_bytes", 0) > 0:
+                costs = replace(costs, vision_bytes=_VISION_UPLOAD_BYTES)
         return super().adjust_rank_costs(costs, context)
 
 

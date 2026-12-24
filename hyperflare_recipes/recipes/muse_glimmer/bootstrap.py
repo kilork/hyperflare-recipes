@@ -38,7 +38,7 @@ from ignition.preparation.scratch import GraphBufferPool, ScratchArena
 from ignition.preparation.tuning import RecordedPreparationSession, with_autotune_effort
 from ignition.progress import phase
 
-from hyperflare_recipes.components.collectives import DMA_PREFILL_TOKENS
+from hyperflare_recipes.components.collectives import DMA_PREFILL_TOKENS, one_shot_all_reduce_tokens
 from hyperflare_recipes.components.grammar_delivery import attach_recipe_grammar_delivery
 from hyperflare_recipes.components.paged_batch import BatchInputs, Metadata, PreparedBatch
 from hyperflare_recipes.components.paged_generation import PreparedGeneration
@@ -164,6 +164,58 @@ class PreparationConfig(BasePreparationConfig):
         return max((width for _, width, _ in self.speculative_round_shapes), default=1)
 
 
+def _unique_resources(*items):
+    unique = []
+    seen = set()
+    for item in items:
+        if item is not None and id(item) not in seen:
+            seen.add(id(item))
+            unique.append(item)
+    return tuple(unique)
+
+
+def _make_host_allocator(core_storage, device, host_regions, fallback_regions):
+    if core_storage is not None:
+        def allocate(name, shape, dtype):
+            region = core_storage.host_allocate(name, shape, dtype)
+            host_regions.append(region)
+            return region
+        return allocate
+    from ignition.preparation.storage_views import MappedHostAllocation
+
+    def allocate(name, shape, dtype):
+        # Keep the previous non-write-combined host mapping; the fallback
+        # allocator must not silently change CUDA host-allocation semantics.
+        region = MappedHostAllocation(
+            tuple(shape), dtype, device, write_combined=False
+        )
+        host_regions.append(region)
+        fallback_regions.append(region)
+        return region
+    return allocate
+
+
+def _local_channel_rows(config: PreparationConfig, *, draft_rows: int, tokens: int, dma_available: bool) -> dict[str, int]:
+    one_shot = (
+        one_shot_all_reduce_tokens(
+            decode_tokens=config.decode_tokens,
+            prefill_capacities=prefill_capacities(config.prefill_chunk_size),
+            draft_tokens=draft_rows,
+            prompt_logprobs=config.prompt_logprobs,
+        )
+        if dma_available
+        else tokens
+    )
+    return {
+        "one_shot": one_shot,
+        "vocabulary": config.decode_samples,
+        "embedding": tokens,
+        "shortlist": draft_rows,
+        "target_topk": config.decode_samples,
+        "logprob": config.decode_samples,
+    }
+
+
 def prepare(snapshot, config: PreparationConfig, *, progress=None, core_storage=None) -> PreparedModel:
     """Single-GPU (TP1) Muse-Glimmer preparation entry point."""
     if len(config.devices) != 1:
@@ -182,20 +234,12 @@ def prepare_rank(snapshot, config: PreparationConfig, *, rank: int, group, progr
     kv_dtype = resolve_kv_dtype(config.kv_cache_dtype)
     kv_dtype_name = str(kv_dtype).removeprefix("torch.")
     host_regions: list[object] = []
-    host_allocate = None
-    if config.host_vision:
-        if core_storage is not None:
-            def host_allocate(name, shape, dtype):
-                region = core_storage.host_allocate(name, shape, dtype)
-                host_regions.append(region)
-                return region
-        else:
-            from ignition.preparation.storage_views import MappedHostAllocation
-
-            def host_allocate(name, shape, dtype):
-                region = MappedHostAllocation(tuple(shape), dtype, device, write_combined=False)
-                host_regions.append(region)
-                return region
+    fallback_host_regions: list[object] = []
+    host_allocate = (
+        _make_host_allocator(core_storage, device, host_regions, fallback_host_regions)
+        if config.host_vision
+        else None
+    )
     draft_snapshot = None
     if config.dflash:
         from hyperflare_recipes.components.draft_snapshot import resolve_draft_snapshot
@@ -314,14 +358,7 @@ def prepare_rank(snapshot, config: PreparationConfig, *, rank: int, group, progr
                 )
 
                 ipc = None if core_storage is None else core_storage.peer_storage
-                collective = create_all_reduce_runtime(
-                    group,
-                    device,
-                    max_tokens=tokens,
-                    hidden_size=weights.config.hidden,
-                    ipc=ipc,
-                )
-                prefill_collective = collective
+                dma_collective = None
                 if config.prefill_chunk_size >= DMA_PREFILL_TOKENS:
                     dma_collective = create_prefill_dma_all_reduce_runtime(
                         group,
@@ -331,19 +368,31 @@ def prepare_rank(snapshot, config: PreparationConfig, *, rank: int, group, progr
                         ipc=ipc,
                         async_transfer_enabled=False,
                     )
-                    if dma_collective is not None:
-                        prefill_collective = dma_collective
+                channel_rows = _local_channel_rows(
+                    config,
+                    draft_rows=draft_rows,
+                    tokens=tokens,
+                    dma_available=dma_collective is not None,
+                )
+                collective = create_all_reduce_runtime(
+                    group,
+                    device,
+                    max_tokens=channel_rows["one_shot"],
+                    hidden_size=weights.config.hidden,
+                    ipc=ipc,
+                )
+                prefill_collective = dma_collective if dma_collective is not None else collective
                 vocabulary_collective = create_all_gather_runtime(
                     group,
                     device,
-                    max_rows=config.decode_samples,
+                    max_rows=channel_rows["vocabulary"],
                     columns=local_vocab * world_size,
                     ipc=ipc,
                 )
                 embedding_collective = create_all_gather_runtime(
                     group,
                     device,
-                    max_rows=tokens,
+                    max_rows=channel_rows["embedding"],
                     columns=weights.config.hidden,
                     ipc=ipc,
                 )
@@ -355,21 +404,21 @@ def prepare_rank(snapshot, config: PreparationConfig, *, rank: int, group, progr
                     shortlist_collective = create_all_gather_runtime(
                         group,
                         device,
-                        max_rows=tokens,
+                        max_rows=channel_rows["shortlist"],
                         columns=shortlist_cols * world_size,
                         ipc=ipc,
                     )
                     target_topk_collective = create_all_gather_runtime(
                         group,
                         device,
-                        max_rows=tokens,
+                        max_rows=channel_rows["target_topk"],
                         columns=topk_cols * world_size,
                         ipc=ipc,
                     )
                     logprob_collective = create_all_gather_runtime(
                         group,
                         device,
-                        max_rows=tokens,
+                        max_rows=channel_rows["logprob"],
                         columns=LOGPROB_SUMMARY * 2 * world_size,
                         ipc=ipc,
                     )
@@ -817,10 +866,14 @@ def prepare_rank(snapshot, config: PreparationConfig, *, rank: int, group, progr
             speculative_round_shapes=config.speculative_round_shapes,
             speculative_graph_budget=config.speculative_graph_budget,
         )
-    channels = (
-        (collective,)
-        if prefill_collective is None or prefill_collective is collective
-        else (collective, prefill_collective)
+    channels = _unique_resources(
+        collective,
+        prefill_collective,
+        vocabulary_collective,
+        embedding_collective,
+        shortlist_collective,
+        target_topk_collective,
+        logprob_collective,
     )
     disposable = [
         prefill_storage,
@@ -893,7 +946,7 @@ def prepare_rank(snapshot, config: PreparationConfig, *, rank: int, group, progr
             speculation,
             *host_regions,
         ),
-        close_resources=tuple(c for c in (*channels, scoring) if c is not None) + tuple(host_regions),
+        close_resources=_unique_resources(scoring, *channels, *fallback_host_regions),
     )
 
 

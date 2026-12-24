@@ -43,12 +43,15 @@
 
 - **Checkpoint and topology:** `meta-models/Muse-Glimmer-1.5-30B-NVFP4@10be8b0a`
   (16.2 GiB stored / 19.8 GiB resident with vision + DFlash2 + BF16 embeddings),
-  qualified at TP1 and single-host TP2 (`--gpus 0,1`) on SM120 with FP8 KV,
-  vision, and DFlash2 on exported cores via `flare run --verify-weights`;
-  `--native-dense-activations` is verified through live uncompiled SM120
-  preparation plus CPU tests and `--language-model-only` through
-  `qualify/glimmer_text.py` text parity plus CPU planning tests (neither has
-  been served through `flare run`), while two-host TP2
+  qualified at TP1 on SM120 with FP8 KV, vision, and DFlash2 on exported cores
+  via `flare run --verify-weights`, and at single-host TP2 (`--gpus 0,1`) with
+  `--host-vision` on the same stack using a runtime that includes the separate
+  `NVIDIA/hyperflare-inference#1215` change for hosts with PCIe relaxed
+  ordering disabled; the default GPU-resident quantized vision path is not yet
+  qualified at TP2. `--native-dense-activations` is verified through live
+  uncompiled SM120 preparation plus CPU tests and `--language-model-only`
+  through `qualify/glimmer_text.py` text parity plus CPU planning tests
+  (neither has been served through `flare run`), while two-host TP2
   (`ignition export --ranks 2` and `ignition join`) and
   `--kv-cache-dtype bf16` are implemented and CPU-tested but not yet
   GPU-qualified. Native context is 1,048,576 tokens (capped to available GPU KV
@@ -70,14 +73,18 @@
   interpolation and 32×32-patch window partitioning across capacities
   `1024`, `4096`, and `16384` (up to 4 images of 4,096 merged tokens per
   request). Pass `--language-model-only` to omit the vision encoder and arena.
-  Pass `--host-vision` to dequantize the vision tower, adapter, and projection
-  to BF16 in mapped host memory (`3.58 GiB` per rank) instead of keeping the
-  native MXFP8/W4A16_NVFP4 weights on the GPU; this frees about `1.61 GiB` of
-  device memory for KV pages. Captured vision graphs stage each layer's BF16
-  weights into transient VRAM before its matmuls, avoiding direct host-memory
-  GEMM reads. It requires the vision encoder (`--host-vision` cannot accompany
-  `--language-model-only`). The default remains GPU-resident quantized vision
-  weights.
+  Pass `--host-vision` to dequantize the 2D vision tower, adapter, and
+  projection weights to BF16 in one mapped host slab (`~3.59 GiB` per rank)
+  instead of keeping the native MXFP8/W4A16_NVFP4 weights on the GPU; this
+  frees about `1.61 GiB` of device memory for KV pages while the small 1D
+  norms and biases stay in VRAM. Captured vision graphs stage each layer's
+  BF16 weights into transient VRAM before its matmuls, avoiding direct
+  host-memory GEMM reads, and stage the patch embedder and position table into
+  transient VRAM as well. It requires the vision encoder (`--host-vision`
+  cannot accompany `--language-model-only`) and discrete GPU memory
+  (`--host-vision` is rejected on unified-memory/integrated GPUs, where host
+  mapping does not free capacity). The default remains GPU-resident quantized
+  vision weights.
 - **Speculation (`meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant@29586efd`):**
   5-layer `W4A16_NVFP4` DFlash2 draft (resolved from a co-located `assistant/`
   directory when present, otherwise downloaded at its pinned revision) tapping
