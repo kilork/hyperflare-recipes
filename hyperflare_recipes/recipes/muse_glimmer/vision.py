@@ -1004,7 +1004,7 @@ class PreparedVision:
             if (not isinstance(tensor, torch.Tensor) or tensor.device != device
                     or tensor.dtype != torch.bfloat16 or not tensor.is_contiguous()):
                 raise ValueError("host-vision staging requires contiguous BF16 vision weights on the rank device")
-        slab = torch.empty((max(tensor.numel() for tensor in tensors),), dtype=torch.bfloat16, device=device)
+        slab = torch.zeros((max(tensor.numel() for tensor in tensors),), dtype=torch.bfloat16, device=device)
         self._example_slab = slab
 
         def example_weight(tensor):

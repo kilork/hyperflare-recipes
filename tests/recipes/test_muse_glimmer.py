@@ -398,7 +398,7 @@ def test_inspect_replacement_handles_minimal_and_invalid_config(tmp_path):
         inspect_replacement(broken, RECIPE.checkpoints[0])
 
 
-def test_host_vision_staging_maps_layer_and_tail_weights():
+def test_host_vision_staging_maps_layer_and_tail_weights(monkeypatch):
     from types import SimpleNamespace
     from hyperflare_recipes.recipes.muse_glimmer.vision import PreparedVision
 
@@ -430,9 +430,16 @@ def test_host_vision_staging_maps_layer_and_tail_weights():
         projection=weight((5, 4)),
     )
     encoder = PreparedVision.__new__(PreparedVision)
+
+    def reject_empty(*args, **kwargs):
+        raise AssertionError("host-vision staging example slab must be zero-initialized")
+
+    monkeypatch.setattr(torch, "empty", reject_empty)
     layer_sources, resident_sources, tail_sources, example_weight = encoder._prepare_staging(
         weights, device
     )
+    assert encoder._example_slab is not None
+    assert torch.count_nonzero(encoder._example_slab) == 0
     assert len(layer_sources) == len(layers)
     assert all(
         set(sources) == {"qkv_weight", "proj_weight", "fc1_weight", "fc2_weight"}
