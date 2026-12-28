@@ -62,13 +62,21 @@ defaulting to thinking enabled with `high` effort (`low`, `high`, `xhigh`,
   scratch, ~3% conservative weight reduction estimate; pass `native` to keep
   uncompressed scales). `--mla-compute-mode` defaults to `bf16` (`auto` lets
   b12x select arithmetic while preserving packed KV).
-- **Speculation (`dspark` / `dfly2`):** Defaults to DSpark (7 drafts, 128-row
+- **Speculation (`dspark` / `dfly2` / `dspine2`):** Defaults to DSpark (7 drafts, 128-row
   packed target cap, 64-graph budget; `--speculative-method dfly2` selects
   DFLY2, max 5 drafts, required for `--draft-body-quantization`). Independent
   draft head overrides: `--draft-head-quantization nvfp4|mxfp8` (retains target
   BF16 head; extra quantized copy not in initial weight estimate) and
   `--markov-head-quantization nvfp4|fp8` (row-scaled E4M3 with FP32 scales).
   Re-export fresh weights when first changing head quantization.
+  `--speculative-method dspine2` validates the pinned
+  `tencent/DeepSeek-V4.1-Flash-1214-DSpine2-b8@2cb6d68d...` sidecar
+  (`DeepseekV4DSpine2DraftModel`, 3 stages, block 8, verify width 9, 8,335,528,876
+  stored draft bytes) and rejects unsupported width/quantization/DCP/offload
+  combinations; its standalone pure-PyTorch forward lives in
+  `hyperflare_recipes/recipes/deepseek41/dspine2.py` (reference math/config/weights
+  in `dspine2_math.py`, `dspine2_config.py`, `dspine2_weights.py`) pending full
+  serving-graph preparation.
 - **Recipe-specific options (`DeepSeek41Parameters`):**
   - `--packed-prefill`: prepares up to four text-only `TerminalPrefill` shapes
     (`W_req <= 128`, `P <= 2,048`, executing all 40 layers without bounded

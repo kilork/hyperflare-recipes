@@ -37,6 +37,13 @@ from hyperflare_recipes.parameters import (
     TieredMoeOffloadParameters,
 )
 from .config import DFLY2_ALLOW_PATTERNS, DFLY2_DRAFT_DIRECTORY, DFLY2_REPOSITORY, DFLY2_REVISION, replicated_attention_bytes
+from .dspine2_config import (
+    DSPINE2_ALLOW_PATTERNS,
+    DSPINE2_DRAFT_DIRECTORY,
+    DSPINE2_REPOSITORY,
+    DSPINE2_REVISION,
+    DSPINE2_WEIGHT_BYTES,
+)
 from .tp3_policy import (
     DeepSeek41TP3Policy,
     SUPPORTED_DCP_DEGREES,
@@ -102,10 +109,13 @@ def _preencoded_mxfp4_csf(checkpoint: Checkpoint | None) -> bool:
     return bool(getattr(checkpoint, "preencoded_mxfp4_csf", False))
 
 
-def _resolve_dfly2_checkpoint(snapshot, plan) -> tuple[str, bool]:
+def _resolve_sidecar_draft_checkpoint(
+    snapshot, plan, *, directory: str, repository: str, revision: str,
+    allow_patterns: tuple[str, ...],
+) -> tuple[str, bool]:
     from hyperflare_recipes.components.draft_snapshot import has_draft_checkpoint_files
 
-    local = Path(snapshot) / DFLY2_DRAFT_DIRECTORY
+    local = Path(snapshot) / directory
     if has_draft_checkpoint_files(local, allow_sharded=True):
         return str(local), True
     from huggingface_hub import snapshot_download
@@ -113,13 +123,27 @@ def _resolve_dfly2_checkpoint(snapshot, plan) -> tuple[str, bool]:
     return (
         str(
             snapshot_download(
-                DFLY2_REPOSITORY,
-                revision=DFLY2_REVISION,
+                repository,
+                revision=revision,
                 cache_dir=plan.hub_cache,
-                allow_patterns=DFLY2_ALLOW_PATTERNS,
+                allow_patterns=allow_patterns,
             )
         ),
         False,
+    )
+
+
+def _resolve_dfly2_checkpoint(snapshot, plan) -> tuple[str, bool]:
+    return _resolve_sidecar_draft_checkpoint(
+        snapshot, plan, directory=DFLY2_DRAFT_DIRECTORY, repository=DFLY2_REPOSITORY,
+        revision=DFLY2_REVISION, allow_patterns=DFLY2_ALLOW_PATTERNS,
+    )
+
+
+def _resolve_dspine2_checkpoint(snapshot, plan) -> tuple[str, bool]:
+    return _resolve_sidecar_draft_checkpoint(
+        snapshot, plan, directory=DSPINE2_DRAFT_DIRECTORY, repository=DSPINE2_REPOSITORY,
+        revision=DSPINE2_REVISION, allow_patterns=DSPINE2_ALLOW_PATTERNS,
     )
 
 
@@ -574,7 +598,25 @@ class DeepSeek41Parameters(RecipeParameters):
                 check_b12x=True,
                 error_cls=UsageError,
             )
-        if self.speculation is not None and self.speculation.method == "dfly2":
+        if self.speculation is not None and self.speculation.method == "dspine2":
+            if self.speculation.draft_tokens != 8:
+                raise UsageError("DeepSeek V4.1 DSpine2-b8 requires exactly eight draft tokens")
+            if (self.speculation.max_draft_tokens is not None
+                    and self.speculation.max_draft_tokens != 8):
+                raise UsageError("DeepSeek V4.1 DSpine2-b8 requires max_draft_tokens=8")
+            if self.vocabulary_parallel_sampling:
+                raise UsageError("DeepSeek V4.1 DSpine2 does not support --vocabulary-parallel-sampling")
+            if any(value is not None for value in (
+                self.draft_quantization.draft_body_quantization,
+                self.draft_quantization.draft_head_quantization,
+                self.draft_quantization.markov_head_quantization,
+            )):
+                raise UsageError("DeepSeek V4.1 DSpine2 does not support draft precision overrides")
+            if self.tiered_moe_offload.enabled:
+                raise UsageError("DeepSeek V4.1 DSpine2 does not yet support --enable-offload")
+            if self.dcp_enabled:
+                raise UsageError("DeepSeek V4.1 DSpine2 does not yet support --dcp")
+        elif self.speculation is not None and self.speculation.method == "dfly2":
             if self.speculation.draft_tokens < 1:
                 raise UsageError("DeepSeek V4.1 DFly2 requires positive draft depth")
             if self.speculation.draft_tokens > 5:
@@ -812,7 +854,8 @@ class DeepSeek41Parameters(RecipeParameters):
         exl3_estimate = getattr(context.checkpoint, "exl3_estimate", None)
         if exl3_estimate is not None and context.world_size is not None:
             is_dfly2 = self.speculation is not None and self.speculation.method == "dfly2"
-            include_dspark = self.speculation is not None and not is_dfly2
+            is_dspine2 = self.speculation is not None and self.speculation.method == "dspine2"
+            include_dspark = self.speculation is not None and not (is_dfly2 or is_dspine2)
             include_engram_full = (
                 context.world_size > 1
                 and not self.tiered_moe_offload.enabled
@@ -842,6 +885,8 @@ class DeepSeek41Parameters(RecipeParameters):
                 dfly2_draft = RECIPE.speculative_methods["dfly2"].draft_bytes
                 assert dfly2_draft is not None
                 weights_bytes += -(-dfly2_draft // context.world_size)
+            if is_dspine2:
+                weights_bytes += -(-DSPINE2_WEIGHT_BYTES // context.world_size)
         policy = self.resolve_policy(context) if context.world_size is not None else None
         if exl3_estimate is None and policy is not None and policy.memory.host_offload_bytes:
             weights_bytes = max(0, weights_bytes - policy.memory.host_offload_bytes)
@@ -888,6 +933,14 @@ class DeepSeek41Parameters(RecipeParameters):
             entries.append(("deepseek41.steering_sidecar_sha256", ParameterScope.TARGET_WEIGHT, digest))
         if self.speculation is None:
             entries = [item for item in entries if item[0] != "speculation.vocabulary_parallel_sampling"]
+        if self.speculation is not None and self.speculation.method == "dspine2":
+            entries.extend([
+                ("deepseek41.dspine2.repository", ParameterScope.DEPLOYMENT, DSPINE2_REPOSITORY),
+                ("deepseek41.dspine2.revision", ParameterScope.DEPLOYMENT, DSPINE2_REVISION),
+                ("deepseek41.dspine2.draft_bytes", ParameterScope.DRAFT_WEIGHT, DSPINE2_WEIGHT_BYTES),
+                ("deepseek41.dspine2.draft_tokens", ParameterScope.DRAFT_WEIGHT, 8),
+                ("deepseek41.dspine2.verify_width", ParameterScope.DRAFT_WEIGHT, 9),
+            ])
         policy = self.resolve_policy(context)
         if policy.has_non_legacy_target_weight_layout(steering_sidecar_sha256=steering_sha):
             entries.append((
@@ -930,8 +983,15 @@ def prepare(snapshot, plan, *, compile_forwards, kernel_cache, progress, retain_
     from ignition.preparation.rank_group import prepare_group
     from .bootstrap import PreparationConfig, prepare_rank
 
+    dspine2_config = None
     if plan.speculation is not None and plan.speculation.method == "dfly2":
         draft_checkpoint, draft_is_embedded = _resolve_dfly2_checkpoint(snapshot, plan)
+    elif plan.speculation is not None and plan.speculation.method == "dspine2":
+        draft_checkpoint, draft_is_embedded = _resolve_dspine2_checkpoint(snapshot, plan)
+        from .config import ModelConfig
+        from .dspine2_config import DSpine2Config
+
+        dspine2_config = DSpine2Config.load(draft_checkpoint, ModelConfig.load(snapshot))
     else:
         draft_checkpoint, draft_is_embedded = None, False
     from .exl3 import is_exl3_quantization
@@ -1017,6 +1077,7 @@ def prepare(snapshot, plan, *, compile_forwards, kernel_cache, progress, retain_
         minimum_pages=plan.minimum_pages,
         draft_checkpoint=draft_checkpoint,
         draft_is_embedded=draft_is_embedded,
+        dspine2_config=dspine2_config,
         sm103=getattr(plan, "sm103", None),
         is_sm121=is_sm121,
         lcm_shards=getattr(getattr(plan, "parameter_context", None), "lcm_shards", None),
@@ -1112,6 +1173,10 @@ RECIPE = Recipe(
         "dspark": SpeculativeMethod(_rank_costs_table(3_043_840), draft_bytes=None),
         "dfly2": SpeculativeMethod(
             _rank_costs_table(2_847_232), draft_bytes=8_847_248_264, label="DFly2", mixed_prefill=False,
+        ),
+        "dspine2": SpeculativeMethod(
+            _rank_costs_table(3_043_840), draft_bytes=DSPINE2_WEIGHT_BYTES,
+            label="DSpine2", mixed_prefill=False,
         ),
     }),
     # Recommended sampling, including top-p 1.0:

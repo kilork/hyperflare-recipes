@@ -120,6 +120,7 @@ from .tp3_policy import (
 )
 from .attention import HIERARCHICAL_INDEXER_QUERY_ROWS, INDEXER_QUERY_ROWS
 from .config import DFly2Config
+from .dspine2_config import DSpine2Config
 from .dcp import (
     DCPContext,
     DCPShards,
@@ -439,6 +440,7 @@ class PreparationConfig(BasePreparationConfig):
     kv_pages: int | None = None
     draft_checkpoint: str | None = None
     draft_is_embedded: bool = False
+    dspine2_config: DSpine2Config | None = None
     speculation_reference_graphs: bool = False
     sm103: SM103Config | None = None
     is_sm121: bool | None = None
@@ -577,15 +579,32 @@ class PreparationConfig(BasePreparationConfig):
     def __post_init__(self):
         if not isinstance(self.parameters, DeepSeek41Parameters):
             raise TypeError("DeepSeek V4.1 PreparationConfig requires DeepSeek41Parameters")
-        if self.speculative_method not in (None, "dspark", "dfly2"):
-            raise ValueError("DeepSeek V4.1 speculative method must be None, 'dspark', or 'dfly2'")
+        if self.speculative_method not in (None, "dspark", "dfly2", "dspine2"):
+            raise ValueError("DeepSeek V4.1 speculative method must be None, 'dspark', 'dfly2', or 'dspine2'")
         if self.mtp_only and (not self.dspark
                 or max(self.speculative_widths, default=1) <= 1 or self.speculative_fixed_width == 1):
             raise ValueError("--mtp-only requires enabled learned speculation with positive draft depth")
         if (self.draft_head_quantization is not None or self.markov_head_quantization is not None
                 or self.draft_body_quantization is not None) and (not self.dspark or self.draft_tokens < 1):
             raise ValueError("draft precision overrides require positive learned draft depth")
-        if self.is_dfly2:
+        if self.is_dspine2:
+            if self.draft_tokens != 8:
+                raise ValueError("DeepSeek V4.1 DSpine2-b8 requires exactly eight draft tokens")
+            if not self.draft_checkpoint:
+                raise ValueError("DeepSeek V4.1 DSpine2 requires a resolved draft checkpoint")
+            if self.vocabulary_parallel_sampling:
+                raise ValueError("DeepSeek V4.1 DSpine2 does not support --vocabulary-parallel-sampling")
+            if any(value is not None for value in (
+                self.draft_body_quantization,
+                self.draft_head_quantization,
+                self.markov_head_quantization,
+            )):
+                raise ValueError("DeepSeek V4.1 DSpine2 does not support draft precision overrides")
+            if self.dspine2_config is not None and not isinstance(self.dspine2_config, DSpine2Config):
+                raise TypeError("DeepSeek V4.1 DSpine2 config must be a DSpine2Config")
+            if self.sm103 is not None:
+                raise ValueError("reference SM103 preparation does not support --speculative-method dspine2")
+        elif self.is_dfly2:
             if not self.draft_tokens:
                 raise ValueError("DeepSeek V4.1 DFly2 requires positive draft depth")
             if max(self.speculative_widths) > 6:
@@ -847,12 +866,16 @@ class PreparationConfig(BasePreparationConfig):
         return self.dspark and self.speculative_method == "dfly2"
 
     @property
+    def is_dspine2(self):
+        return self.dspark and self.speculative_method == "dspine2"
+
+    @property
     def draft_tokens(self):
         return max(self.speculative_widths) - 1 if self.dspark else 0
 
     @property
     def draft_block_size(self):
-        return (self.draft_tokens + 1) if self.is_dfly2 else self.draft_tokens
+        return (self.draft_tokens + 1) if (self.is_dfly2 or self.is_dspine2) else self.draft_tokens
 
     @property
     def all_reduce_tokens(self):
@@ -2325,6 +2348,7 @@ def _preparation_identity_payload(
     expert_scale_compression: str | None = None,
     trellismx_manifest_sha256: str | None = None,
     dfly_identity: Mapping[str, object] | None = None,
+    dspine2_identity: Mapping[str, object] | None = None,
     steering_sidecar_sha256: str | None = None,
 ) -> dict[str, object]:
     """Build the deterministic tuning/forward-identity payload for DeepSeek V4.1 preparation."""
@@ -2341,6 +2365,9 @@ def _preparation_identity_payload(
     if dfly_identity is not None:
         payload["speculative_method"] = "dfly2"
         payload["dfly2"] = dfly_identity
+    if dspine2_identity is not None:
+        payload["speculative_method"] = "dspine2"
+        payload["dspine2"] = dspine2_identity
     if steering_sidecar_sha256 is not None:
         payload["steering_sidecar_sha256"] = steering_sidecar_sha256
     return payload
@@ -2724,6 +2751,22 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
 def _prepare_rank_impl(
     snapshot, config, *, rank, group, progress=None, core_storage=None, _dcp_cleanup: list[object]
 ):
+    if config.is_dspine2:
+        from .config import ModelConfig
+
+        if config.dspine2_config is None:
+            if not config.draft_checkpoint:
+                raise ValueError("DeepSeek V4.1 DSpine2 requires a resolved draft checkpoint")
+            target = ModelConfig.load(snapshot)
+            dspine2 = DSpine2Config.load(config.draft_checkpoint, target)
+            dspine2.validate_target(target.text)
+        else:
+            dspine2 = config.dspine2_config
+        raise NotImplementedError(
+            "DeepSeek V4.1 DSpine2-b8 validation and standalone draft forward are implemented; "
+            "serving graph preparation is pending the DSpine2 preparation phase "
+            f"(verify_width={dspine2.verify_num_draft_tokens}, draft_bytes={dspine2.draft_weight_bytes})"
+        )
     if config.sm103 is not None:
         return _prepare_reference_rank(snapshot, config, rank=rank, group=group,
                                        progress=progress, core_storage=core_storage)
@@ -3245,6 +3288,10 @@ def _prepare_rank_impl(
             expert_scale_compression=effective_scale_compression,
             trellismx_manifest_sha256=None if tmx_source is None else tmx_source.manifest_sha256,
             dfly_identity=dfly_identity,
+            dspine2_identity=(
+                None if not config.is_dspine2 or config.dspine2_config is None
+                else config.dspine2_config.manifest_metadata()
+            ),
             steering_sidecar_sha256=None if getattr(weights, "steering", None) is None else weights.steering.sha256.hex(),
         )
         if config.dcp_degree > 1:
@@ -3937,6 +3984,11 @@ def _prepare_rank_impl(
         "packed_prefill": config.packed_prefill,
         "packed_prefill_shapes": packed_shapes,
         "speculative_method": config.speculative_method,
+        **({"dspine2": config.dspine2_config.manifest_metadata(),
+            "dspine2_estimate": config.dspine2_config.resource_estimate(
+                len(config.devices), target_device_bytes=getattr(weights, "allocated_bytes", None)
+            )}
+           if config.is_dspine2 and config.dspine2_config is not None else {}),
         "draft_body_quantization": config.draft_body_quantization,
         "draft_head_quantization": config.draft_head_quantization,
         "markov_head_quantization": config.markov_head_quantization,
