@@ -15,7 +15,7 @@ from dataclasses import dataclass
 from functools import partial
 
 import torch
-from b12x.preparation import PreparedCall, is_composite_plan
+from b12x.preparation import PreparedCall, get_active_sm_count, is_composite_plan
 
 from hyperflare_recipes.components.collectives import order_barrier
 from hyperflare_recipes.components.dense_epilogues import (
@@ -1488,12 +1488,7 @@ def active_sm_count_for_device(device) -> int:
     dev = torch.device(device)
     if dev.type != "cuda":
         return 1
-    import b12x
-
-    getter = getattr(b12x, "get_active_sm_count", None)
-    if getter is None:
-        from b12x._lib.utils.device import get_active_sm_count as getter
-    return int(getter(dev))
+    return int(get_active_sm_count(dev))
 
 
 def session_autotune_enabled(session) -> bool:
@@ -1984,13 +1979,24 @@ def _schedule_session_cache_key(
     )
 
 
+def _attach_compilation_variant(forward, variant: str):
+    tag = str(variant) if variant else "shared"
+    existing = getattr(forward, "compilation_variant", None)
+    if existing and existing != "shared":
+        tag = existing if tag in ("shared", existing) else f"{existing}.{tag}"
+    setattr(forward, "compilation_variant", tag)
+    return forward
+
+
 def _schedule_forward_names(
     key: SharedExpertScheduleKey,
     schedule_candidates: Sequence[str],
     *,
-    plan_digest: str = "",
+    group_index: int = 0,
 ) -> dict[str, str]:
-    payload = {"geometry": key.to_geometry(), "plan_digest": str(plan_digest)}
+    payload: dict[str, object] = {"geometry": key.to_geometry()}
+    if group_index:
+        payload["group_index"] = int(group_index)
     key_digest = hashlib.sha256(
         json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
     ).hexdigest()[:12]
@@ -2052,6 +2058,7 @@ def select_shared_expert_schedule(
     atol: float = 2e-2,
     _precompiled: tuple[dict[str, object], dict[str, object]] | None = None,
     _plan_digest: str | None = None,
+    _forward_names: dict[str, str] | None = None,
 ) -> dict[str, object]:
     """Select a ``ConcurrentSharedExpert`` overlap schedule via ``race_compositions``.
 
@@ -2106,11 +2113,19 @@ def select_shared_expert_schedule(
 
     reset_fn = partial(output_tensor.fill_, float("nan")) if reset_output is None else reset_output
     signature = _schedule_signature(key, signature_kind)
-    forward_names = _schedule_forward_names(key, schedule_candidates, plan_digest=eff_plan_digest)
+    # Keep catalog names rank-invariant across heterogeneous GPUs; isolate rank-specific
+    # child plan selections via ``compilation_variant`` so AOT cache never collides.
+    forward_names = (
+        _schedule_forward_names(key, schedule_candidates)
+        if _forward_names is None
+        else dict(_forward_names)
+    )
     owns_compiled = _precompiled is None
     forwards = (
         {
-            forward_names[schedule]: build_candidate_forward(schedule)
+            forward_names[schedule]: _attach_compilation_variant(
+                build_candidate_forward(schedule), eff_plan_digest
+            )
             for schedule in schedule_candidates
         }
         if owns_compiled
@@ -2322,6 +2337,12 @@ class SharedExpertScheduleTuning:
         _validate_schedule_candidates(key, entry.default_schedule, None)
         entry.key = key
 
+    def bind_defaults(self) -> None:
+        """Bind each target's default without building trials or inspecting child plans."""
+        for entry in self._entries:
+            entry.apply_schedule(entry.default_schedule)
+        self._entries.clear()
+
     def _grouped_entries(
         self,
     ) -> list[tuple[SharedExpertScheduleKey, str, list[_ScheduleTargetEntry]]]:
@@ -2399,6 +2420,7 @@ class SharedExpertScheduleTuning:
         by_device_resident_bytes: dict[torch.device, int] = {}
         captured_by_device: dict[torch.device, tuple[dict[str, object], dict[str, object]]] = {}
 
+        key_group_counts: dict[SharedExpertScheduleKey, int] = {}
         try:
             for key, plan_sig, entries in grouped:
                 rep = entries[0]
@@ -2419,8 +2441,12 @@ class SharedExpertScheduleTuning:
                         (key, entries, None, {}, eff_plan_digest, cache_key, schedule_candidates)
                     )
                     continue
+                group_idx = key_group_counts.get(key, 0)
+                key_group_counts[key] = group_idx + 1
+                # Keep catalog names rank-invariant across heterogeneous GPUs; isolate rank-specific
+                # child plan selections via ``compilation_variant`` so AOT cache never collides.
                 forward_names = _schedule_forward_names(
-                    key, schedule_candidates, plan_digest=eff_plan_digest
+                    key, schedule_candidates, group_index=group_idx
                 )
                 signature = _schedule_signature(key, trial.signature_kind)
                 device = trial.output_tensor.device
@@ -2446,7 +2472,9 @@ class SharedExpertScheduleTuning:
                 )
                 for schedule in schedule_candidates:
                     name = forward_names[schedule]
-                    dev_forwards[name] = trial.build_candidate_forward(schedule)
+                    dev_forwards[name] = _attach_compilation_variant(
+                        trial.build_candidate_forward(schedule), eff_plan_digest
+                    )
                     dev_signatures[name] = signature
                 prepared_groups.append(
                     (key, entries, trial, forward_names, eff_plan_digest, cache_key, schedule_candidates)
@@ -2522,6 +2550,7 @@ class SharedExpertScheduleTuning:
                             atol=trial.atol,
                             _precompiled=(group_graphs, group_compiled),
                             _plan_digest=eff_plan_digest,
+                            _forward_names=forward_names,
                         )
                     for entry in entries:
                         entry.apply_schedule(str(chosen["implementation"]))
@@ -2607,6 +2636,13 @@ def has_shared_expert_schedule_targets(session) -> bool:
         return False
     registry = _session_schedule_registry(session, create=False)
     return bool(registry)
+
+
+def bind_default_shared_expert_schedules(session) -> None:
+    """Drain schedule targets when preparation skips forward compilation."""
+    registry = _session_schedule_registry(session, create=False)
+    if registry is not None:
+        registry.bind_defaults()
 
 
 def tune_shared_expert_schedules(

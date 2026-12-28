@@ -17,7 +17,7 @@
 - **Precision scopes (`--online-mxfp8`, `--online-mxfp8-scope`):**
   - Default preparation runs BF16 weights and BF16 KV cache.
   - `--online-mxfp8` converts projections to MXFP8 at load time. Supported
-    scopes: `bf16kv-fp8vit` (default on SM120), `all-head-bf16kv-fp8vit`,
+    scopes: `bf16kv-fp8vit` (default on SM120/SM121), `all-head-bf16kv-fp8vit`,
     `bf16kv`, `all-head-bf16kv`, `all`, `all-head`, and `llm-only`.
   - FP8-KV scopes (`all`, `all-head`, `llm-only`) store unit-scale FP8 E4M3 KV
     cache, halving page and continuation partial-page bytes from 3,670,016 to
@@ -44,10 +44,10 @@
   - On SM103, fused pre-encoded MXFP8 projections and the SM120/SM121 decode
     megakernel are disabled so `--online-mxfp8` falls back to `PreparedRMSNorm`
     + `QuantizedProjection` and layer-by-layer decoding.
-  - SM120 FP8 ragged vision attention requires compute capability `12.0`:
-    default `--online-mxfp8` falls back to BF16 `PreparedVarlenAttention` on
-    SM103/SM121, while explicit `*-fp8vit` scopes are rejected at admission on
-    non-SM120 GPUs.
+  - FP8 ragged vision attention requires compute capability `12.0` or `12.1`
+    (SM120/SM121): default `--online-mxfp8` falls back to BF16
+    `PreparedVarlenAttention` on SM103 and other non-SM120/SM121 GPUs, while
+    explicit `*-fp8vit` scopes are rejected at admission on unsupported GPUs.
   - SM121, SM103, CUDA Green Context partitioned serving, and `--reuse-weights`
     qualification remain open in [docs/TODO.txt](../TODO.txt).
 - **Frontend and template:** `frontend.py` validates checkpoint tokenizer IDs

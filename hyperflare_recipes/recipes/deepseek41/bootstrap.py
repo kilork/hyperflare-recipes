@@ -41,6 +41,7 @@ from ignition.parameters import (
     VisionParameters,
 )
 from ignition.preparation.capture import capture_forwards
+from hyperflare_recipes.components.capture_cleanup import reset_failed_preparation_graphs
 from ignition.preparation.rebuild_manifest import declare_weights
 from .contract import prepare as prepare_contract, PATCH_CAPACITIES, INPUT_VOCABULARY
 from hyperflare_recipes.components.deepseek_vision import (PreparedVision, VisionInputs, VisionScratch,
@@ -51,7 +52,15 @@ from hyperflare_recipes.parameters import (
 )
 from ignition.preparation.checkpoint import inspect_indexed_checkpoint
 from ignition.preparation.collectives import CollectivePreparation, create_roce_runtime
-from hyperflare_recipes.components.collectives import create_all_gather_runtime, create_all_reduce_runtime, create_dma_all_reduce_runtime, create_result_broadcast_runtime
+from hyperflare_recipes.components.collectives import (
+    CaptureCollectives,
+    capture_collective_target,
+    release_preparation_session_owners,
+    create_all_gather_runtime,
+    create_all_reduce_runtime,
+    create_dma_all_reduce_runtime,
+    create_result_broadcast_runtime,
+)
 from ignition.preparation.disposable import storage_ranges
 from ignition.preparation import core_snapshot
 from ignition.preparation.compile_pool import worker_device_bytes_override
@@ -121,7 +130,6 @@ from .dcp import (
     DCP_TOPK,
     NVFP4_LATENT_RECORD_BYTES,
     align_dcp_context,
-    enter_runtime_capture,
     page_tokens_for_dcp,
 )
 from .decoder import PreparedDecoder, Scratch, DraftScratch, _is_dma_runtime
@@ -131,10 +139,7 @@ from .dfly2_weights import DFly2Weights
 from hyperflare_recipes.components.dspark import PreparedContext, PreparedMarkov
 from .dspark import PreparedDraft
 from .engram import LookaheadInputs, Tables
-from hyperflare_recipes.components.grammar_delivery import (
-    attach_recipe_grammar_delivery,
-    grammar_delivery_enabled,
-)
+from hyperflare_recipes.components.grammar_delivery import attach_recipe_grammar_delivery
 from hyperflare_recipes.components.paged_generation import PreparedGeneration
 from hyperflare_recipes.components.paged_maintenance import PreparedMaintenance
 from .pool import ContinuationPool, PAGE_TOKENS, continuation_layout, page_bytes
@@ -1314,70 +1319,8 @@ def _collective_runtimes(config, group, device, *, coordinator, core_storage, ve
     return collective, prefill, vocabulary, result, draft_vocabulary
 
 
-class _CaptureCollectives:
-    """Combine multiple collective runtimes into one capture and warmup handle."""
-
-    def __init__(self, *collectives):
-        seen: set[int] = set()
-        items = []
-        for item in collectives:
-            if item is not None and id(item) not in seen:
-                seen.add(id(item))
-                items.append(item)
-        self._items = tuple(items)
-        self._saved_spin_limits: list[tuple[object, list[tuple[object, object]]]] = []
-
-    @property
-    def spin_limit(self):
-        limits = [
-            limit
-            for item in self._items
-            if (limit := getattr(item, "spin_limit", None)) is not None
-        ]
-        return min(limits) if limits else None
-
-    @spin_limit.setter
-    def spin_limit(self, value) -> None:
-        if self._saved_spin_limits and value == self._saved_spin_limits[-1][0]:
-            _, saved = self._saved_spin_limits.pop()
-            for item, prev in saved:
-                item.spin_limit = prev
-            return
-        targets = [
-            (item, getattr(item, "spin_limit"))
-            for item in self._items
-            if hasattr(item, "spin_limit")
-        ]
-        if value is None:
-            self._saved_spin_limits.clear()
-        elif targets:
-            non_none = [limit for _, limit in targets if limit is not None]
-            prev_key = min(non_none) if non_none else None
-            self._saved_spin_limits.append((prev_key, targets))
-        for item, _ in targets:
-            item.spin_limit = value
-
-    @contextlib.contextmanager
-    def capture(self, stream=None):
-        with contextlib.ExitStack() as stack:
-            for item in self._items:
-                stack.enter_context(enter_runtime_capture(item, stream=stream))
-            yield
-
-
-def _capture_collective_target(*collectives):
-    """Return a single collective handle suitable for ``capture_forwards(collective=...)``."""
-    seen: set[int] = set()
-    unique = []
-    for item in collectives:
-        if item is not None and id(item) not in seen:
-            seen.add(id(item))
-            unique.append(item)
-    if not unique:
-        return None
-    if len(unique) == 1:
-        return unique[0]
-    return _CaptureCollectives(*unique)
+_CaptureCollectives = CaptureCollectives
+_capture_collective_target = capture_collective_target
 
 
 def _admission_host_allocator(policy, host_allocator):
@@ -1389,18 +1332,7 @@ def _admission_host_allocator(policy, host_allocator):
 
 def _release_preparation_session_owners(session, *, tight_tp3_resident: bool) -> None:
     """Release tuning, example, and compiled-program owners before retiring scratch pools."""
-    if tight_tp3_resident:
-        clear_tuning_owners = getattr(session, "clear_tuning_owners", None)
-        if callable(clear_tuning_owners):
-            clear_tuning_owners()
-        else:
-            clear_private_tuning_owners = getattr(session, "_clear_tuning_owners", None)
-            if callable(clear_private_tuning_owners):
-                clear_private_tuning_owners()
-    if hasattr(session, "release_example_owners"):
-        session.release_example_owners()
-    if hasattr(session, "reclaim_programs"):
-        session.reclaim_programs()
+    release_preparation_session_owners(session, clear_tuning_owners=tight_tp3_resident)
 
 
 class _ProcessGroupCloser:
@@ -2184,7 +2116,7 @@ def _assemble_reference_prepared_model(model, *, config, metadata_path, snapshot
     torch.cuda.synchronize(device)
     torch.cuda.empty_cache()
     release_unused()
-    free, total = torch.cuda.mem_get_info(device)
+    free, total = device_memory_info(device)
     assets = {"tokenizer": verified_file_asset(metadata_path / "tokenizer.json")}
     buffers["request_pending_token"] = requests.pending_token
     server_config = {"identity": identity, "model_id": snapshot_name,
@@ -2777,7 +2709,15 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
             _dcp_cleanup=dcp_cleanup,
         )
     except BaseException:
-        _close_dcp_cleanup(dcp_cleanup)
+        if dcp_cleanup:
+            devices = getattr(config, "devices", None)
+            drain_device = (
+                torch.device("cuda", devices[rank])
+                if devices is not None and rank < len(devices)
+                else None
+            )
+            reset_failed_preparation_graphs((), device=drain_device, owners=(), outer_cleanup=dcp_cleanup)
+            _close_dcp_cleanup(dcp_cleanup)
         raise
 
 
@@ -2985,7 +2925,6 @@ def _prepare_rank_impl(
             progress(f"Host-mapped vision weights: {weights.vision_host_region.nbytes / (1 << 30):.3f} GiB per rank")
     sequence = persistent_zeros(1, torch.int64, device)
     frame = persistent_zeros(1, torch.int32, device)
-    grammar_readiness = grammar_delivery_enabled(shard=shard)
     tables = Tables.prepare(
         manifest,
         weights.config,
@@ -2997,7 +2936,7 @@ def _prepare_rank_impl(
         progress=progress,
         shard=shard,
         lcm_shards=lcm_shards,
-        extra_readiness_intervals=int(grammar_readiness),
+        extra_readiness_intervals=1,
         engram_staging_host=bool(policy is not None and policy.memory.engram_staging_host),
     )
     with phase(progress, "Allocate model state and collectives"):
@@ -3045,8 +2984,8 @@ def _prepare_rank_impl(
         )
         grammar_delivery = attach_recipe_grammar_delivery(
             requests, config, completion,
-            timings=tables.timings if grammar_readiness else None,
-            readiness_interval=len(tables.geometry.layer_ids) if grammar_readiness else None,
+            timings=tables.timings,
+            readiness_interval=len(tables.geometry.layer_ids),
             shard=shard,
         )
         verification_samples = (
@@ -3648,7 +3587,7 @@ def _prepare_rank_impl(
                             context_factory=ctx_factory,
                             sample=sample)
                         if getattr(decoder, "is_asym_row_shard", False):
-                            forward.compilation_variant = f"rank{shard.rank}"
+                            forward.compilation_variant = f"{forward.compilation_variant}.rank{shard.rank}"
                         fields = (*forward_inputs, "vision_token_indices", "vision_feature_slot") if mode == "prefill" and vision_state is not None else forward_inputs
                         if graph_kind == "prefill" and lookahead_inputs is not None:
                             fields = (*fields, "lookahead_token_ids", "lookahead_query_lengths")
@@ -3801,6 +3740,9 @@ def _prepare_rank_impl(
                 _sp.materialize()
         pool.clear_for_preparation()
 
+    graphs = {}
+    repack_tuning_graphs = None
+    stream = None
     try:
         if feature_pool is not None:
             torch.cuda.synchronize(device)
@@ -3945,9 +3887,10 @@ def _prepare_rank_impl(
         )
     except BaseException as exc:
         primary_exc = exc
-        if grammar_delivery is not None:
-            grammar_delivery.close()
-        tiered.close()
+        _close_failed_preparation(
+            graphs, device=device, grammar_delivery=grammar_delivery, tiered=tiered,
+            repack_tuning_graphs=repack_tuning_graphs, dcp_cleanup=_dcp_cleanup, session=session, stream=stream,
+        )
         raise
     finally:
         if unbacked_dynamic:
@@ -3963,7 +3906,7 @@ def _prepare_rank_impl(
     release_unused()
     if group is not None:
         torch.distributed.barrier(group=group)
-    free, total = torch.cuda.mem_get_info(device)
+    free, total = device_memory_info(device)
     assets = {"tokenizer": verified_file_asset(metadata_path / "tokenizer.json")}
     buffers["request_pending_token"] = requests.pending_token
     server_config = {"identity": identity, "model_id": snapshot.name,
@@ -4073,3 +4016,17 @@ def _prepare_rank_impl(
     if rank == 0 and policy is not None:
         model.package_sidecars = {"tp3-policy.json": policy.to_metadata()}
     return model
+
+
+def _close_failed_preparation(
+    graphs, *, device, grammar_delivery, tiered, repack_tuning_graphs=None, dcp_cleanup=None, session=None, stream=None,
+):
+    if repack_tuning_graphs:
+        graphs = (*graphs.values(), *(tuner.graph for tuner in repack_tuning_graphs.values()))
+    # The outer rank handler may close only the DCP owners left in its list.
+    reset_failed_preparation_graphs(
+        graphs, device=device, owners=(grammar_delivery, tiered, session, stream), outer_cleanup=dcp_cleanup,
+    )
+    if grammar_delivery is not None:
+        grammar_delivery.close()
+    tiered.close()

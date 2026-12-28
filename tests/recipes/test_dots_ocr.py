@@ -605,11 +605,13 @@ def test_dots_ocr_architecture_gating_sm103_sm121_sm120(monkeypatch):
 
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _dev=None: (12, 1))
     assert ck.supports_sm12x_fused_mxfp8(cuda0) is True
-    assert ck.supports_sm120_fp8_vit_attn(cuda0) is False
+    assert ck.supports_sm120_fp8_vit_attn(cuda0) is True
 
+    for cap in ((10, 3), (9, 0), (12, 2)):
+        monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _dev=None, c=cap: c)
+        assert ck.supports_sm120_fp8_vit_attn(cuda0) is False
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _dev=None: (10, 3))
     assert ck.supports_sm12x_fused_mxfp8(cuda0) is False
-    assert ck.supports_sm120_fp8_vit_attn(cuda0) is False
     assert ck.supports_sm12x_fused_mxfp8(torch.device("cpu")) is False
     assert ck.supports_sm120_fp8_vit_attn(torch.device("cpu")) is False
 
@@ -622,15 +624,16 @@ def test_dots_ocr_architecture_gating_sm103_sm121_sm120(monkeypatch):
         RECIPE.parameters,
         online_mxfp8=replace(RECIPE.parameters.online_mxfp8, enabled=True, scope="bf16kv-fp8vit"),
     )
-    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _dev=None: (12, 0))
-    assert _resolve_device_precision(default_mxfp8, cuda0, vision=True) == (True, True, False, True, "bfloat16")
-    assert _resolve_device_precision(explicit_fp8vit, cuda0, vision=True) == (True, True, False, True, "bfloat16")
+    for cap in ((12, 0), (12, 1)):
+        monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _dev=None, c=cap: c)
+        assert _resolve_device_precision(default_mxfp8, cuda0, vision=True) == (True, True, False, True, "bfloat16")
+        assert _resolve_device_precision(explicit_fp8vit, cuda0, vision=True) == (True, True, False, True, "bfloat16")
 
-    for cap in ((10, 3), (12, 1)):
+    for cap in ((10, 3), (9, 0), (12, 2)):
         monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _dev=None, c=cap: c)
         assert _resolve_device_precision(default_mxfp8, cuda0, vision=True) == (True, True, False, False, "bfloat16")
         assert _resolve_device_precision(explicit_fp8vit, cuda0, vision=False) == (True, True, False, False, "bfloat16")
-        with pytest.raises(ValueError, match="requires SM120"):
+        with pytest.raises(ValueError, match="requires SM120 or SM121"):
             _resolve_device_precision(explicit_fp8vit, cuda0, vision=True)
 
     # 3. PreparedDecoderLayer and PreparedVision disable _fused_mxfp8 (encoded=None) on SM103.

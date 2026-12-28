@@ -6,7 +6,8 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from collections.abc import Sequence
+from dataclasses import dataclass, replace
 
 import torch
 import triton
@@ -25,9 +26,10 @@ from ignition.preparation.persistent import persistent_copy
 from ignition.preparation.tensor_metadata import record_numeric_tensor
 from ignition.preparation.triton import warmup_triton
 
-from .contract import LATENT_RECORD_BYTES, LOOP_SWA_WINDOW, PAGE_RECORDS, VOCABULARY
+from .contract import INDEX_RECORD_BYTES, LATENT_RECORD_BYTES, LOOP_SWA_WINDOW, PAGE_RECORDS, VOCABULARY
+from .dcp import build_dcp_chunk_swa_slots_op, build_dcp_swa_indices
 from .decoder import DEFAULT_DENSE_INTERMEDIATE_SIZE, LayerScratch, PreparedGlm54DecoderLayer
-from .indexer import IndexMetadata
+from .indexer import IndexMetadata, _validate_active_width, compute_active_width
 from .mla import HIDDEN_SIZE, NUM_HEADS, QK_ROPE_HEAD_DIM, MLAScratch, _projection_activation_mode
 from .model import Glm54Config, Glm54TextConfig
 from .moe import MoeScratch
@@ -262,6 +264,8 @@ def _commit_spec_swa_ring_kernel(
         return
 
     src_idx = q_start + col
+    if src_idx >= total_tokens:
+        return
     pos = tl.load(positions_ptr + src_idx).to(tl.int64)
     if pos < 0:
         return
@@ -276,6 +280,78 @@ def _commit_spec_swa_ring_kernel(
     )
     tl.store(
         ring_cache_u64_ptr + dst_base + offs,
+        vals,
+        mask=mask,
+        eviction_policy="evict_first",
+    )
+
+
+@triton.jit(do_not_specialize=("total_tokens", "window_size", "ring_row_stride_u64"))
+def _commit_spec_swa_ring_batched_kernel(
+    records_u64_ptr,
+    ring_base_u64_ptr,
+    ring_layer_offsets_u64_ptr,
+    positions_ptr,
+    query_start_loc_ptr,
+    state_slots_ptr,
+    emitted_counts_ptr,
+    memory_capacity_ptr,
+    total_tokens,
+    window_size,
+    ring_row_stride_u64,
+    RECORD_U64: tl.constexpr,
+    BLOCK_U64: tl.constexpr,
+):
+    """Commit one accepted record per layer, request and verification column.
+
+    Uses a GLM-5.4-local kernel rather than ``PreparedRingCommit`` because
+    speculative verification indexes ragged ``query_start_loc`` spans and
+    per-token ``positions``, bounds-checks dynamic ``memory_capacity[0]`` and
+    ``total_tokens``, and streams 656-byte latent records as vectorized
+    ``int64`` transfers with ``evict_first`` while
+    ``PreparedGlm54Stack.commit_swa_records`` retains an independent-storage
+    fallback.
+    """
+    layer = tl.program_id(0).to(tl.int64)
+    req = tl.program_id(1).to(tl.int64)
+    col = tl.program_id(2).to(tl.int64)
+    q_start = tl.load(query_start_loc_ptr + req).to(tl.int64)
+    q_end = tl.load(query_start_loc_ptr + req + 1).to(tl.int64)
+    seq_len = q_end - q_start
+    emitted = tl.load(emitted_counts_ptr + req).to(tl.int64)
+    count = tl.minimum(emitted, seq_len)
+    state_slot = tl.load(state_slots_ptr + req).to(tl.int64)
+    state_limit = tl.load(memory_capacity_ptr).to(tl.int64)
+    if (
+        (count <= 0)
+        | (col >= count)
+        | (q_start < 0)
+        | (q_start >= total_tokens)
+        | (state_slot <= 0)
+        | (state_slot >= state_limit)
+    ):
+        return
+
+    src_idx = q_start + col
+    if src_idx >= total_tokens:
+        return
+    pos = tl.load(positions_ptr + src_idx).to(tl.int64)
+    if pos < 0:
+        return
+
+    layer_off_u64 = tl.load(ring_layer_offsets_u64_ptr + layer).to(tl.int64)
+    src_base = (layer * total_tokens + src_idx) * RECORD_U64
+    dst_base = layer_off_u64 + state_slot * ring_row_stride_u64 + (pos % window_size) * RECORD_U64
+    offs = tl.arange(0, BLOCK_U64)
+    mask = offs < RECORD_U64
+    vals = tl.load(
+        records_u64_ptr + src_base + offs,
+        mask=mask,
+        other=0,
+        eviction_policy="evict_first",
+    )
+    tl.store(
+        ring_base_u64_ptr + dst_base + offs,
         vals,
         mask=mask,
         eviction_policy="evict_first",
@@ -471,6 +547,144 @@ def _commit_spec_swa_ring_fake(
     pass
 
 
+def _compute_shared_ring_layer_offsets_u64(ring_caches: Sequence[torch.Tensor]) -> tuple[int, ...] | None:
+    """Return int64 element offsets from the first ring, or None when rings cannot share a batched launch."""
+    if not ring_caches:
+        return None
+    first = ring_caches[0]
+    if (
+        first.ndim != 3
+        or first.shape[0] == 0
+        or first.shape[1] == 0
+        or first.shape[2] != LATENT_RECORD_BYTES
+        or first.stride(0) < first.shape[1] * LATENT_RECORD_BYTES
+        or first.stride(0) % 8
+        or first.stride(1) != LATENT_RECORD_BYTES
+        or first.stride(2) != 1
+    ):
+        return None
+    storage = first.untyped_storage()
+    base_offset = first.storage_offset()
+    offsets = []
+    for ring in ring_caches:
+        if (
+            ring.dtype != torch.uint8
+            or ring.device != first.device
+            or ring.shape != first.shape
+            or ring.stride() != first.stride()
+            or ring.untyped_storage() is not storage
+            or ring.storage_offset() % 8
+        ):
+            return None
+        offsets.append((ring.storage_offset() - base_offset) // 8)
+    min_gap_u64 = first.shape[1] * _RECORD_U64
+    ordered = sorted(offsets)
+    if any(b - a < min_gap_u64 for a, b in zip(ordered, ordered[1:])):
+        return None
+    if first.shape[0] > 1 and ordered[-1] - ordered[0] + min_gap_u64 > first.stride(0) // 8:
+        return None
+    return tuple(offsets)
+
+
+@torch.library.custom_op("flare::glm54_commit_spec_swa_ring_batched", mutates_args=("ring_caches",))
+def _commit_spec_swa_ring_batched_op(
+    records: torch.Tensor,
+    ring_caches: Sequence[torch.Tensor],
+    ring_layer_offsets_u64: torch.Tensor,
+    expected_offsets_u64: Sequence[int],
+    positions: torch.Tensor,
+    query_start_loc: torch.Tensor,
+    state_slots: torch.Tensor,
+    emitted_counts: torch.Tensor,
+    memory_capacity: torch.Tensor,
+    max_width: int,
+    window_size: int,
+) -> None:
+    if (
+        records.ndim != 3
+        or records.dtype != torch.uint8
+        or not records.is_contiguous()
+        or records.storage_offset() % 8
+        or records.shape[2] != LATENT_RECORD_BYTES
+        or positions.shape != (records.shape[1],)
+    ):
+        raise ValueError("speculative SWA records must be contiguous uint8 [layers, tokens, record_bytes]")
+    num_layers, total_tokens, _ = records.shape
+    if len(ring_caches) != num_layers:
+        raise ValueError("speculative SWA requires one ring per record layer")
+    actual_offsets = _compute_shared_ring_layer_offsets_u64(ring_caches) if num_layers else ()
+    if num_layers and (actual_offsets is None or ring_caches[0].device != records.device):
+        raise ValueError("speculative SWA rings must share aligned uint8 storage and strides on the records device")
+    if tuple(expected_offsets_u64) != actual_offsets:
+        raise ValueError("speculative SWA ring offsets must match the bound ring layout")
+    if window_size <= 0 or (num_layers and ring_caches[0].shape[1] < window_size) or max_width > window_size:
+        raise ValueError("speculative SWA window must be positive, fit the ring, and cover max_width")
+    if (
+        ring_layer_offsets_u64.shape != (num_layers,)
+        or ring_layer_offsets_u64.dtype != torch.int64
+        or not ring_layer_offsets_u64.is_contiguous()
+        or ring_layer_offsets_u64.device != records.device
+    ):
+        raise ValueError("speculative SWA requires one contiguous int64 offset per layer on the records device")
+    num_seqs = state_slots.numel()
+    if (
+        state_slots.ndim != 1
+        or query_start_loc.shape != (num_seqs + 1,)
+        or emitted_counts.shape != (num_seqs,)
+        or memory_capacity.numel() < 1
+        or positions.dtype != torch.int64
+        or state_slots.dtype != torch.int64
+        or query_start_loc.dtype != torch.int32
+        or emitted_counts.dtype != torch.int32
+        or memory_capacity.dtype != torch.int64
+        or any(
+            t.device != records.device or not t.is_contiguous()
+            for t in (positions, query_start_loc, state_slots, emitted_counts, memory_capacity)
+        )
+    ):
+        raise ValueError("invalid speculative SWA request metadata")
+    if not records.is_cuda:
+        raise ValueError("speculative SWA records must be on CUDA")
+    if num_layers == 0 or num_seqs <= 0 or total_tokens == 0 or max_width <= 0:
+        return
+
+    ring_base_u64 = ring_caches[0].view(torch.int64)
+    with torch.cuda.device(records.device):
+        _commit_spec_swa_ring_batched_kernel[(num_layers, num_seqs, max_width)](
+            records.view(torch.int64),
+            ring_base_u64,
+            ring_layer_offsets_u64,
+            positions,
+            query_start_loc,
+            state_slots,
+            emitted_counts,
+            memory_capacity,
+            total_tokens,
+            window_size,
+            ring_base_u64.stride(0),
+            RECORD_U64=_RECORD_U64,
+            BLOCK_U64=_BLOCK_U64,
+            **_SWA_STAGE_LAUNCH_OPTIONS,
+        )
+
+
+@_commit_spec_swa_ring_batched_op.register_fake
+def _commit_spec_swa_ring_batched_fake(
+    records: torch.Tensor,
+    ring_caches: Sequence[torch.Tensor],
+    ring_layer_offsets_u64: torch.Tensor,
+    expected_offsets_u64: Sequence[int],
+    positions: torch.Tensor,
+    query_start_loc: torch.Tensor,
+    state_slots: torch.Tensor,
+    emitted_counts: torch.Tensor,
+    memory_capacity: torch.Tensor,
+    max_width: int,
+    window_size: int,
+) -> None:
+    pass
+
+
 def _warmup_ring_swa_staging(
     device: torch.device,
     *,
@@ -550,21 +764,22 @@ def _warmup_ring_swa_staging(
         if include_spec_commit:
             records_u64 = torch.zeros((1, _RECORD_U64), dtype=torch.int64, device=device)
             emitted = torch.zeros((1,), dtype=torch.int32, device=device)
+            offsets_u64 = torch.zeros((1,), dtype=torch.int64, device=device)
+            spec_args = (
+                positions, query_start_loc, state_slots, emitted, memory_capacity, 1, window_size, ring_row_stride_u64
+            )
             warmup_triton(
                 _commit_spec_swa_ring_kernel,
-                (
-                    records_u64,
-                    ring_u64,
-                    positions,
-                    query_start_loc,
-                    state_slots,
-                    emitted,
-                    memory_capacity,
-                    1,
-                    window_size,
-                    ring_row_stride_u64,
-                ),
+                (records_u64, ring_u64, *spec_args),
                 (1, 1),
+                RECORD_U64=_RECORD_U64,
+                BLOCK_U64=_BLOCK_U64,
+                **_SWA_STAGE_LAUNCH_OPTIONS,
+            )
+            warmup_triton(
+                _commit_spec_swa_ring_batched_kernel,
+                (records_u64.unsqueeze(0), ring_u64, offsets_u64, *spec_args),
+                (1, 1, 1),
                 RECORD_U64=_RECORD_U64,
                 BLOCK_U64=_BLOCK_U64,
                 **_SWA_STAGE_LAUNCH_OPTIONS,
@@ -602,6 +817,7 @@ class DecoderScratch:
         dense_intermediate_size: int = DEFAULT_DENSE_INTERMEDIATE_SIZE,
         loop_swa_window: int = LOOP_SWA_WINDOW,
         logit_rows: int | None = None,
+        dcp_size: int = 1,
         empty: bool = False,
     ) -> DecoderScratch:
         if type(sample_rows) is not int or not 0 < sample_rows <= tokens:
@@ -629,6 +845,7 @@ class DecoderScratch:
             loop_swa_window=loop_swa_window,
             has_indexer=True,
             has_swa=True,
+            dcp_size=dcp_size,
             empty=empty,
         )
         dense = MLPScratch.allocate(tokens, HIDDEN_SIZE, local_dense, device)
@@ -744,6 +961,7 @@ class PreparedGlm54Stack:
         record_swa: bool = False,
         verification_width: int = 1,
         memory_capacity: torch.Tensor | None = None,
+        dcp=None,
     ) -> None:
         if mode not in ("decode", "prefill"):
             raise ValueError(f"GLM-5.4 stack mode must be 'decode' or 'prefill', got {mode!r}")
@@ -776,9 +994,11 @@ class PreparedGlm54Stack:
         if metadata.sample_indices.shape != scratch.hidden.shape[:1]:
             raise ValueError("GLM-5.4 sample indices and hidden-output capacities differ")
 
+        dcp_size = 1 if dcp is None else int(dcp.dcp_size)
         blocks_per_page, _, _ = resolve_page_geometry(
             page_tokens,
             loop_swa_window=text.loop_swa_window,
+            dcp_size=dcp_size,
         )
         first_loop_state = state.layers[text.loop_start_layer].loop
         if first_loop_state is None:
@@ -803,6 +1023,8 @@ class PreparedGlm54Stack:
         self.device = metadata.token_ids.device
         self.page_tokens = page_tokens
         self.blocks_per_page = blocks_per_page
+        self.dcp = dcp
+        self.dcp_size = dcp_size
         self.loop_start = text.loop_start_layer
         self.loop_end = text.loop_end_layer
         self.loop_count = text.loop_layers
@@ -884,17 +1106,21 @@ class PreparedGlm54Stack:
         else:
             swa_builder_page_size = self._extra_page_size
 
-        self.swa_slot_builder = PreparedSwaSlotBuilder(
-            page_size=swa_builder_page_size,
-            window_size=self.loop_swa_window,
-            max_window=int(scratch.mla.swa_selected_indices.shape[1]),
-            ring_capacity=ring_capacity,
-            device=self.device,
-            positions_dtype=metadata.indexed.positions.dtype,
-            requests_dtype=metadata.indexed.requests.dtype,
-            extra_selected_indices=scratch.mla.swa_selected_indices,
-            extra_selected_lengths=scratch.mla.swa_selected_lengths,
-            warmup=True,
+        self.swa_slot_builder = (
+            None
+            if (self.dcp is not None and self.mode == "decode")
+            else PreparedSwaSlotBuilder(
+                page_size=swa_builder_page_size,
+                window_size=self.loop_swa_window,
+                max_window=int(scratch.mla.swa_selected_indices.shape[1]),
+                ring_capacity=ring_capacity,
+                device=self.device,
+                positions_dtype=metadata.indexed.positions.dtype,
+                requests_dtype=metadata.indexed.requests.dtype,
+                extra_selected_indices=scratch.mla.swa_selected_indices,
+                extra_selected_lengths=scratch.mla.swa_selected_lengths,
+                warmup=True,
+            )
         )
 
         if self._use_ring_swa_staging:
@@ -948,6 +1174,7 @@ class PreparedGlm54Stack:
                 inv_freq=self.inv_freq,
                 num_valid_tokens=metadata.indexed.num_tokens,
                 steering=layer_steering,
+                dcp=dcp,
             )
             self.layers.append(layer)
             if self.loop_start <= index < self.loop_end:
@@ -963,6 +1190,18 @@ class PreparedGlm54Stack:
                 self.cycle1_layers.append(cycle1)
             if progress is not None:
                 progress(f"declared {mode} layer {index + 1}/{num_layers}")
+
+        self._index_active_width: torch.Tensor | None = None
+        for layer in self.layers:
+            indexer = layer.attention.indexer
+            if indexer is not None and indexer._active_width is not None:
+                if self._index_active_width is None:
+                    self._index_active_width = indexer._active_width
+                elif indexer._active_width is not self._index_active_width:
+                    raise RuntimeError(
+                        "GLM-5.4 prefill full indexers must share one bound active_width buffer"
+                    )
+        self._use_index_active_width = self._index_active_width is not None
 
         self.lm_head = (
             PreparedVocabularyProjection(
@@ -981,6 +1220,10 @@ class PreparedGlm54Stack:
             if self.sample
             else None
         )
+        self._spec_ring_offsets_host: tuple[int, ...] | None = None
+        self._spec_ring_bound_caches: tuple[torch.Tensor, ...] | None = None
+        self._spec_ring_layer_offsets_u64: torch.Tensor | None = None
+        self._refresh_spec_ring_batch()
 
     def functional(self, *, session) -> PreparedGlm54Stack:
         """Release declaration scratch so forwards allocate invocation-local tensors."""
@@ -990,7 +1233,8 @@ class PreparedGlm54Stack:
             self.embedding.functional(session=session, dynamic_inputs=True)
         for gate in self.loop_gates:
             gate.functional()
-        self.swa_slot_builder.functional()
+        if self.swa_slot_builder is not None:
+            self.swa_slot_builder.functional()
         for layer in self.layers:
             layer.functional(session=session)
         for layer in self.cycle1_layers:
@@ -1000,6 +1244,7 @@ class PreparedGlm54Stack:
         self.scratch = None
         self.metadata = None
         self.feedback = None
+        self._index_active_width = None
         self._functional = True
         return self
 
@@ -1009,36 +1254,93 @@ class PreparedGlm54Stack:
             layer.rebind_pages()
         for layer in self.cycle1_layers:
             layer.rebind_pages()
+        self._refresh_spec_ring_batch()
+
+    def _loop_ring_caches(self) -> list[torch.Tensor]:
+        rings = []
+        for offset in range(self.loop_count):
+            loop_state = self.state.layers[self.loop_start + offset].loop
+            assert loop_state is not None
+            rings.append(loop_state.cache)
+        return rings
+
+    def _refresh_spec_ring_batch(self) -> None:
+        rings: list[torch.Tensor] = []
+        offsets_u64 = None
+        if self.record_swa and not self.paged_swa and self.loop_count > 0:
+            rings = self._loop_ring_caches()
+            offsets_u64 = _compute_shared_ring_layer_offsets_u64(rings)
+        self._spec_ring_offsets_host = offsets_u64
+        if offsets_u64 is None or self.device.type != "cuda":
+            self._spec_ring_bound_caches = None
+            self._spec_ring_layer_offsets_u64 = None
+            return
+        self._spec_ring_bound_caches = tuple(rings)
+        offsets = torch.tensor(offsets_u64, dtype=torch.int64, device=self.device)
+        bound = self._spec_ring_layer_offsets_u64
+        if bound is not None and bound.shape == offsets.shape:
+            bound.copy_(offsets)
+        else:
+            self._spec_ring_layer_offsets_u64 = persistent_copy(offsets)
+            record_numeric_tensor(self._spec_ring_layer_offsets_u64)
 
     def commit_swa_records(
         self,
-        swa_records: tuple[torch.Tensor, ...] | None,
+        swa_records: torch.Tensor | tuple[torch.Tensor, ...] | None,
         emitted_counts: torch.Tensor,
         metadata: DecoderMetadata,
     ) -> None:
-        """Commit only accepted speculative verification records into each loop layer's SWA ring."""
+        """Commit accepted speculative records (contiguous [layers, tokens, 656] slab or per-layer tuple) into SWA rings."""
         if swa_records is None or self.paged_swa:
             return
+        indexed = metadata.indexed
+        if isinstance(swa_records, torch.Tensor) and (
+            swa_records.ndim != 3
+            or swa_records.dtype != torch.uint8
+            or swa_records.shape[1:] != (indexed.positions.shape[0], LATENT_RECORD_BYTES)
+            or not swa_records.is_contiguous()
+        ):
+            raise ValueError("commit_swa_records requires a contiguous uint8 [layers, tokens, record_bytes] slab")
         if len(swa_records) != self.loop_count:
             raise ValueError(
                 f"commit_swa_records expected {self.loop_count} loop layer records, got {len(swa_records)}"
             )
-        indexed = metadata.indexed
+        ring_caches = self._loop_ring_caches()
         counts_i32 = emitted_counts.to(torch.int32)
-        for offset, records in enumerate(swa_records):
-            loop_state = self.state.layers[self.loop_start + offset].loop
-            assert loop_state is not None
-            _commit_spec_swa_ring_op(
-                records,
-                loop_state.cache,
-                indexed.positions,
-                indexed.query_start_loc,
-                indexed.state_slots,
-                counts_i32,
-                self.memory_capacity,
-                self.verification_width,
-                self.loop_swa_window,
+        args = (
+            indexed.positions,
+            indexed.query_start_loc,
+            indexed.state_slots,
+            counts_i32,
+            self.memory_capacity,
+            self.verification_width,
+            self.loop_swa_window,
+        )
+        # Dynamo cannot trace Tensor.storage_offset() or untyped_storage(); verify bound ring
+        # tensor identity during compilation and full storage/offset layout on eager calls.
+        bound_caches = self._spec_ring_bound_caches
+        use_batched = self._spec_ring_layer_offsets_u64 is not None and (
+            (
+                bound_caches is not None
+                and len(ring_caches) == len(bound_caches)
+                and all(ring is bound for ring, bound in zip(ring_caches, bound_caches))
             )
+            if torch.compiler.is_compiling()
+            else _compute_shared_ring_layer_offsets_u64(ring_caches) == self._spec_ring_offsets_host
+        )
+        if use_batched:
+            assert self._spec_ring_offsets_host is not None
+            slab = swa_records if isinstance(swa_records, torch.Tensor) else torch.stack(swa_records)
+            _commit_spec_swa_ring_batched_op(
+                slab,
+                ring_caches,
+                self._spec_ring_layer_offsets_u64,
+                self._spec_ring_offsets_host,
+                *args,
+            )
+            return
+        for records, ring in zip(swa_records, ring_caches, strict=True):
+            _commit_spec_swa_ring_op(records, ring, *args)
 
     def _embed(self, metadata: DecoderMetadata) -> torch.Tensor:
         if self.host_embedding is not None:
@@ -1061,25 +1363,42 @@ class PreparedGlm54Stack:
         *,
         num_valid_tokens: torch.Tensor,
         token_scale: torch.Tensor | None,
-    ) -> tuple[torch.Tensor, tuple[torch.Tensor, ...] | None]:
+        linear_latent_slab: torch.Tensor | None = None,
+        recon_end_sp: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
         if not self._functional:
             raise RuntimeError(
                 "ring-SWA multi-token staging requires PreparedGlm54Stack.functional(session=...) before execution"
             )
+        dcp_decode = self.dcp is not None and self.mode == "decode"
+        swa_width = self.loop_swa_window // self.dcp_size if dcp_decode else self.loop_swa_window
         chunk_swa_slots = torch.empty((self.tokens,), dtype=torch.int64, device=hidden.device)
         chunk_swa_indices = torch.empty(
-            (self.tokens, self.loop_swa_window), dtype=torch.int32, device=hidden.device
+            (self.tokens, swa_width), dtype=torch.int32, device=hidden.device
         )
         chunk_swa_lengths = torch.empty((self.tokens,), dtype=torch.int32, device=hidden.device)
-        _build_chunk_swa_slots_op(
-            indexed.positions,
-            indexed.requests,
-            indexed.query_start_loc,
-            chunk_swa_slots,
-            chunk_swa_indices,
-            chunk_swa_lengths,
-            self.loop_swa_window,
-        )
+        if dcp_decode:
+            build_dcp_chunk_swa_slots_op(
+                indexed.positions,
+                indexed.requests,
+                indexed.query_start_loc,
+                self.dcp.rank_tensor,
+                chunk_swa_slots,
+                chunk_swa_indices,
+                chunk_swa_lengths,
+                self.dcp_size,
+                self.loop_swa_window,
+            )
+        else:
+            _build_chunk_swa_slots_op(
+                indexed.positions,
+                indexed.requests,
+                indexed.query_start_loc,
+                chunk_swa_slots,
+                chunk_swa_indices,
+                chunk_swa_lengths,
+                self.loop_swa_window,
+            )
 
         # One transient chunk-SWA buffer reused serially across all loop layers in cycle 1.
         chunk_swa_cache = torch.empty(
@@ -1088,7 +1407,15 @@ class PreparedGlm54Stack:
             device=hidden.device,
         )
         chunk_base = self.sequences * self.loop_swa_window
-        recorded: list[torch.Tensor] | None = [] if self.record_swa else None
+        recorded_slab = None
+        if self.record_swa:
+            if len(self.cycle1_layers) != self.loop_count:
+                raise ValueError(
+                    f"cycle1_layers length ({len(self.cycle1_layers)}) must match loop_count ({self.loop_count})"
+                )
+            recorded_slab = torch.empty(
+                (self.loop_count, self.tokens, LATENT_RECORD_BYTES), dtype=torch.uint8, device=hidden.device
+            )
 
         for offset, cycle1_layer in enumerate(self.cycle1_layers):
             loop_state = self.state.layers[self.loop_start + offset].loop
@@ -1104,6 +1431,16 @@ class PreparedGlm54Stack:
                 self.loop_swa_window,
             )
             prev_topk, prev_len = first_cycle_topk[offset]
+            layer_linear_latent = None
+            if linear_latent_slab is not None and recon_end_sp is not None:
+                assert self.dcp is not None
+                layer_linear_latent = self.dcp.kv_reconstruct.reconstruct_latent(
+                    self.state.layers[self.loop_start + offset].cache,
+                    indexed.block_table,
+                    recon_end_sp,
+                    linear_latent_slab,
+                    dependencies=(hidden,),
+                )
             hidden, _, _ = cycle1_layer(
                 hidden,
                 indexed,
@@ -1115,10 +1452,11 @@ class PreparedGlm54Stack:
                 extra_slots=chunk_swa_slots,
                 num_valid_tokens=num_valid_tokens,
                 token_scale=token_scale,
+                linear_latent_cache=layer_linear_latent,
             )
-            if recorded is not None:
+            if recorded_slab is not None:
                 flat = chunk_swa_cache.view(-1, LATENT_RECORD_BYTES)
-                recorded.append(flat[chunk_base : chunk_base + self.tokens].clone())
+                recorded_slab[offset].copy_(flat[chunk_base : chunk_base + self.tokens])
             else:
                 _commit_swa_ring_op(
                     chunk_swa_cache,
@@ -1130,23 +1468,38 @@ class PreparedGlm54Stack:
                     self.loop_swa_window,
                 )
 
-        return hidden, (None if recorded is None else tuple(recorded))
+        return hidden, recorded_slab
 
     def __call__(
         self,
         metadata: DecoderMetadata,
-    ) -> tuple[torch.Tensor | None, torch.Tensor | None, torch.Tensor | None, tuple[torch.Tensor, ...] | None]:
+    ) -> tuple[torch.Tensor | None, torch.Tensor | None, torch.Tensor | None, torch.Tensor | None]:
         return self.forward(metadata)
 
     def forward(
         self,
         metadata: DecoderMetadata,
-    ) -> tuple[torch.Tensor | None, torch.Tensor | None, torch.Tensor | None, tuple[torch.Tensor, ...] | None]:
+    ) -> tuple[torch.Tensor | None, torch.Tensor | None, torch.Tensor | None, torch.Tensor | None]:
         """Run the full looped forward and return ``(sampled_hidden, logits, full_hidden, swa_records)``."""
         if getattr(self.weights, "steering", None) is not None and metadata.steering_scale is None:
             raise ValueError("steering-enabled GLM-5.4 decoder requires per-token steering_scale metadata")
 
         indexed = metadata.indexed
+        if self._use_index_active_width:
+            if self._functional:
+                if indexed.active_width is None:
+                    indexed = replace(indexed, active_width=compute_active_width(indexed.positions))
+                else:
+                    _validate_active_width(indexed.active_width, self.device, label="metadata")
+            elif self._index_active_width is not None:
+                width = (
+                    _validate_active_width(indexed.active_width, self.device, label="metadata")
+                    if indexed.active_width is not None
+                    else compute_active_width(indexed.positions)
+                )
+                if width is not self._index_active_width:
+                    self._index_active_width.copy_(width)
+                indexed = replace(indexed, active_width=self._index_active_width)
         num_valid_tokens = indexed.num_tokens
         token_scale = metadata.steering_scale
 
@@ -1156,10 +1509,79 @@ class PreparedGlm54Stack:
         if self.vision is not None:
             self.vision.inject(metadata, hidden)
 
+        dcp_prefill = self.dcp is not None and self.mode == "prefill"
+        dcp_decode = self.dcp is not None and self.mode == "decode"
+        linear_latent_slab: torch.Tensor | None = None
+        linear_index_slab: torch.Tensor | None = None
+        linear_index_raw: torch.Tensor | None = None
+        recon_end_sp: torch.Tensor | None = None
+        full_end_sp: torch.Tensor | None = None
+        if dcp_prefill:
+            assert self.dcp is not None
+            total_linear_blocks = self.dcp.max_superpages * self.dcp_size
+            linear_latent_slab = torch.empty(
+                (total_linear_blocks, PAGE_RECORDS, LATENT_RECORD_BYTES),
+                dtype=torch.uint8,
+                device=hidden.device,
+            )
+            linear_index_slab = torch.empty(
+                (total_linear_blocks, PAGE_RECORDS, INDEX_RECORD_BYTES),
+                dtype=torch.uint8,
+                device=hidden.device,
+            )
+            linear_index_raw = torch.empty_like(linear_index_slab)
+            start_pos = indexed.positions[:1].clamp_min(0)
+            recon_end_sp = (
+                ((start_pos + self.page_tokens - 1) // self.page_tokens)
+                .clamp(0, self.dcp.max_superpages)
+                .to(torch.int32)
+            )
+            end_pos = torch.where(
+                indexed.positions[:1] >= 0,
+                indexed.positions[:1] + num_valid_tokens.to(torch.int64),
+                0,
+            )
+            full_end_sp = (
+                ((end_pos + self.page_tokens - 1) // self.page_tokens)
+                .clamp(0, self.dcp.max_superpages)
+                .to(torch.int32)
+            )
+
+        def _reconstruct_for_layer(layer_idx: int, dep: torch.Tensor):
+            if not dcp_prefill:
+                return None, None
+            assert (
+                self.dcp is not None
+                and linear_latent_slab is not None
+                and linear_index_slab is not None
+                and linear_index_raw is not None
+                and recon_end_sp is not None
+            )
+            layer_state = self.state.layers[layer_idx]
+            lat = self.dcp.kv_reconstruct.reconstruct_latent(
+                layer_state.cache,
+                indexed.block_table,
+                recon_end_sp,
+                linear_latent_slab,
+                dependencies=(dep,),
+            )
+            idx = None
+            if layer_state.index is not None and self.layers[layer_idx].attention.indexer is not None:
+                idx = self.dcp.kv_reconstruct.reconstruct_index(
+                    layer_state.index.cache,
+                    indexed.block_table,
+                    recon_end_sp,
+                    linear_index_raw,
+                    linear_index_slab,
+                    dependencies=(lat,),
+                )
+            return lat, idx
+
         # 1. Prelude layers 0 .. loop_start - 1.
         topk_indices: torch.Tensor | None = None
         selected_lengths: torch.Tensor | None = None
         for index in range(0, self.loop_start):
+            lin_lat, lin_idx = _reconstruct_for_layer(index, hidden)
             hidden, topk_indices, selected_lengths = self.layers[index](
                 hidden,
                 indexed,
@@ -1167,6 +1589,8 @@ class PreparedGlm54Stack:
                 prev_selected_lengths=selected_lengths,
                 num_valid_tokens=num_valid_tokens,
                 token_scale=token_scale,
+                linear_latent_cache=lin_lat,
+                linear_index_cache=lin_idx,
             )
 
         # 2. Loop cycle 0 over physical layers loop_start .. loop_end - 1.
@@ -1176,6 +1600,7 @@ class PreparedGlm54Stack:
         beta0 = self.loop_gates[0].compute_beta(cycle0_in)
         first_cycle_topk: list[tuple[torch.Tensor, torch.Tensor]] = []
         for index in range(self.loop_start, self.loop_end):
+            lin_lat, lin_idx = _reconstruct_for_layer(index, hidden)
             hidden, topk_indices, selected_lengths = self.layers[index](
                 hidden,
                 indexed,
@@ -1183,6 +1608,8 @@ class PreparedGlm54Stack:
                 prev_selected_lengths=selected_lengths,
                 num_valid_tokens=num_valid_tokens,
                 token_scale=token_scale,
+                linear_latent_cache=lin_lat,
+                linear_index_cache=lin_idx,
             )
             assert topk_indices is not None and selected_lengths is not None
             first_cycle_topk.append((topk_indices, selected_lengths))
@@ -1191,7 +1618,7 @@ class PreparedGlm54Stack:
         # 3. Loop cycle 1 over shared-weight dual-bank loop views.
         cycle1_in = hidden.clone()
         beta1 = self.loop_gates[1].compute_beta(cycle1_in)
-        swa_records: tuple[torch.Tensor, ...] | None = None
+        swa_records: torch.Tensor | None = None
         if self._use_ring_swa_staging:
             hidden, swa_records = self._run_cycle1_ring_staged(
                 hidden,
@@ -1199,15 +1626,39 @@ class PreparedGlm54Stack:
                 first_cycle_topk,
                 num_valid_tokens=num_valid_tokens,
                 token_scale=token_scale,
+                linear_latent_slab=linear_latent_slab,
+                recon_end_sp=full_end_sp,
             )
         else:
-            swa_indices, swa_lengths = self.swa_slot_builder(
-                indexed.positions,
-                indexed.requests,
-                indexed.swa_block_table,
-            )
+            if dcp_decode:
+                assert self.dcp is not None
+                swa_indices, swa_lengths = build_dcp_swa_indices(
+                    indexed.positions,
+                    indexed.requests,
+                    indexed.state_slots,
+                    dcp_rank=self.dcp.rank_tensor,
+                    dcp_size=self.dcp_size,
+                    window_size=self.loop_swa_window,
+                    ring_capacity=int(self.state.layers[self.loop_start].loop.ring_capacity),
+                )
+            else:
+                swa_indices, swa_lengths = self.swa_slot_builder(
+                    indexed.positions,
+                    indexed.requests,
+                    indexed.swa_block_table,
+                )
             for offset, cycle1_layer in enumerate(self.cycle1_layers):
                 prev_topk, prev_len = first_cycle_topk[offset]
+                lin_lat = None
+                if dcp_prefill:
+                    assert self.dcp is not None and linear_latent_slab is not None and full_end_sp is not None
+                    lin_lat = self.dcp.kv_reconstruct.reconstruct_latent(
+                        self.state.layers[self.loop_start + offset].cache,
+                        indexed.block_table,
+                        full_end_sp,
+                        linear_latent_slab,
+                        dependencies=(hidden,),
+                    )
                 hidden, _, _ = cycle1_layer(
                     hidden,
                     indexed,
@@ -1217,12 +1668,14 @@ class PreparedGlm54Stack:
                     swa_selected_lengths=swa_lengths,
                     num_valid_tokens=num_valid_tokens,
                     token_scale=token_scale,
+                    linear_latent_cache=lin_lat,
                 )
         hidden = self.loop_gates[1].apply_residual(cycle1_in, hidden, beta1)
 
         # 4. Coda layers loop_end .. num_hidden_layers - 1 resume cycle 0's IndexShare chain.
         topk_indices, selected_lengths = first_cycle_topk[-1]
         for index in range(self.loop_end, len(self.layers)):
+            lin_lat, lin_idx = _reconstruct_for_layer(index, hidden)
             hidden, topk_indices, selected_lengths = self.layers[index](
                 hidden,
                 indexed,
@@ -1230,6 +1683,8 @@ class PreparedGlm54Stack:
                 prev_selected_lengths=selected_lengths,
                 num_valid_tokens=num_valid_tokens,
                 token_scale=token_scale,
+                linear_latent_cache=lin_lat,
+                linear_index_cache=lin_idx,
             )
 
         if not self.need_final_norm:

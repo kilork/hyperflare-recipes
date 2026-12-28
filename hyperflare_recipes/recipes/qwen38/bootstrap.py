@@ -44,10 +44,7 @@ from hyperflare_recipes.components.collectives import (
     one_shot_all_reduce_tokens,
 )
 from ignition.components.capacity import speculative_token_capacity, batch_capacities, request_capacity, serving_modes
-from hyperflare_recipes.components.grammar_delivery import (
-    attach_recipe_grammar_delivery,
-    grammar_delivery_enabled,
-)
+from hyperflare_recipes.components.grammar_delivery import attach_recipe_grammar_delivery
 from ignition.components.sampling import AdmissionBuffers
 from hyperflare_recipes.recipes.qwen38.checkpoint import (
     frontend_asset_path,
@@ -55,6 +52,7 @@ from hyperflare_recipes.recipes.qwen38.checkpoint import (
     serving_context,
 )
 from ignition.preparation.capture import capture_forwards
+from hyperflare_recipes.components.capture_cleanup import reset_failed_preparation_graphs
 from .contract import prepare as prepare_contract
 from ignition.preparation.contract import history_region
 from ignition.preparation.rebuild_manifest import declare_weights
@@ -394,15 +392,14 @@ def _tether_identity(config, draft_config):
 
 def _identity(manifest, world_size=1, *, config=None, draft_config=None, steering_sha256: str | None = None,
               tether_identity=None):
-    sources = {path.name: hashlib.sha256(path.read_bytes()).hexdigest()
-               for path in sorted(Path(__file__).parent.glob("*.py"))}
-    components = Path(__file__).parents[2] / "components"
-    sources.update({f"components/{path.name}": hashlib.sha256(path.read_bytes()).hexdigest()
-                    for path in sorted(components.glob("*.py"))})
+    """Namespace in-memory and persistent Helios/Selene prefix caches; bump `"contract"` if a recipe or
+    component change alters KV or continuation-state semantics under unchanged checkpoint and config inputs."""
     geometry = getattr(manifest, "geometry", QWEN38_GEOMETRY)
     value = {"checkpoint": REVISION if geometry is QWEN38_GEOMETRY else geometry.name,
              "headers": manifest.headers_sha256,
-             "config": manifest.metadata_sha256["config.json"], "recipe": sources, "kv_dtype": "float8_e4m3fn", "page_size": 64, "world_size": world_size}
+             "config": manifest.metadata_sha256["config.json"],
+             "contract": "qwen38.graph-inputs.v1",
+             "kv_dtype": "float8_e4m3fn", "page_size": 64, "world_size": world_size}
     if steering_sha256 is not None:
         value["steering_sidecar_sha256"] = steering_sha256
     if config is not None:
@@ -758,6 +755,27 @@ def _rebuild_weights(weights, mtp_weights, draft_weights, draft_head):
     }, layers=('layers', 'tree.model.language_model.layers'))
 
 
+def _tune_shared_expert_schedules(session, tuning, *, compile_decoder, coordinator, config,
+                                  progress, core_storage, report):
+    from hyperflare_recipes.components.expert_overlap import (
+        bind_default_shared_expert_schedules,
+        has_shared_expert_schedule_targets,
+        tune_shared_expert_schedules,
+    )
+
+    if not has_shared_expert_schedule_targets(session):
+        return
+    if not compile_decoder:
+        bind_default_shared_expert_schedules(session)
+        return
+    with phase(progress, "Tune shared-expert overlap"), transient_storage_context(core_storage):
+        tuning["shared_expert_schedules"] = tune_shared_expert_schedules(
+            session, coordinator=coordinator, cache_root=config.kernel_cache,
+        )
+    torch.cuda.empty_cache()
+    report(f"shared-expert overlap schedules: {tuning['shared_expert_schedules']}")
+
+
 @with_autotune_effort
 def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *,
                    progress=None, compile_decoder: bool = True, rank: int = 0,
@@ -1085,15 +1103,14 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *,
                     max_batch=slots, **host_storage)
                 export_table = CombinedPLETable(table, tether_channel)
             base_readiness_intervals = 2 if tether_channel is not None else 1
-            grammar_readiness = grammar_delivery_enabled(shard=shard)
-            table.timings = ReadinessTimings.allocate(frame, base_readiness_intervals + int(grammar_readiness))
+            table.timings = ReadinessTimings.allocate(frame, base_readiness_intervals + 1)
             completion = CompletionOutputs.allocate((2, slots, VECTOR_TOKENS_FIELD + config.completion_token_capacity), device=device)
             grammar_delivery = attach_recipe_grammar_delivery(
                 requests,
                 config,
                 completion,
-                timings=table.timings if grammar_readiness else None,
-                readiness_interval=base_readiness_intervals if grammar_readiness else None,
+                timings=table.timings,
+                readiness_interval=base_readiness_intervals,
                 min_packed_rows=sample_rows,
                 shard=shard,
             )
@@ -1349,6 +1366,10 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *,
         transient_tune = transient_storage_context(core_storage)
         with phase(progress, "Prepare and tune kernels") as stage, transient_tune:
             tuning = session.tune(show_progress=progress is not None, console=stage.console)
+        _tune_shared_expert_schedules(
+            session, tuning, compile_decoder=compile_decoder, coordinator=coordinator, config=config,
+            progress=progress, core_storage=core_storage, report=report,
+        )
         workspaces.release_preparation()
         scratch = s = None
         vision_scratch.clear()
@@ -1402,7 +1423,7 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *,
                 else:
                     final_cache = {index: value.resize_pages_for_preparation(page_capacity)
                                    for index, value in cache.items()}
-                report(f"{page_capacity * page_bytes / (1 << 20):.1f} MiB per GPU · {page_capacity:,} pages")
+                report(f"{page_capacity * page_bytes / (1 << 20):.1f} MiB per GPU, {page_capacity:,} pages")
                 rebind_cache(final_cache)
                 for owner in owners:
                     if isinstance(owner, PreparedMaintenance):
@@ -1506,12 +1527,18 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *,
                                     if runtime is not None and runtime is not collective),
                              *((vocabulary_collective, collective) if collective is not None else ())))
     except BaseException:
-        torch.cuda.synchronize(device)
-        for graph in graphs.values():
-            graph.reset()
-        tiered.close()
-        session.close()
-        if grammar_delivery is not None:
-            grammar_delivery.close()
-        export_table.close()
+        _close_failed_preparation(graphs, device=device, tiered=tiered, session=session,
+                                  grammar_delivery=grammar_delivery, export_table=export_table)
         raise
+
+
+def _close_failed_preparation(graphs, *, device, tiered, session, grammar_delivery, export_table):
+    # Work queued before capture still needs a drain when the graph catalog is empty.
+    reset_failed_preparation_graphs(
+        graphs, device=device, owners=(tiered, session, grammar_delivery, export_table),
+    )
+    tiered.close()
+    session.close()
+    if grammar_delivery is not None:
+        grammar_delivery.close()
+    export_table.close()

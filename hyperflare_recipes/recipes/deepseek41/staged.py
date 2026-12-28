@@ -51,7 +51,10 @@ import torch
 import torch.nn.functional as F
 import triton
 
-from ignition.components.grammar_delivery import publish_single_token_grammar_proposals
+from ignition.components.grammar_delivery import (
+    publish_grammar_proposals,
+    publish_single_token_grammar_proposals,
+)
 from ignition.components.state import save_hidden
 from ignition.preparation.aot import CompiledStage, StageTensorSpec
 
@@ -2819,6 +2822,24 @@ class _PackedTargetStemStage:
             steering_scales=getattr(o.inputs, "steering_scales", None),
             page_row_indices=safe,
         )
+        gd = getattr(t.operations[0], "grammar_delivery", None) if getattr(t, "operations", ()) else None
+        if gd is not None:
+            publish_grammar_proposals(
+                o.inputs.row_slot_ids[:batch],
+                o.inputs.row_generations[:batch],
+                metadata.query_start_loc[:batch],
+                metadata.lengths,
+                o.inputs.live_rows,
+                metadata.query_start_loc[batch : batch + 1],
+                candidates_out[:, 1:],
+                o.requests.generation,
+                o.requests.status,
+                gd.last_commit_seq,
+                gd.last_emitted_count,
+                gd.last_emitted_tokens,
+                gd.mailbox.device_view,
+                o.sequence,
+            )
 
         (
             metadata,
@@ -2961,6 +2982,24 @@ class _ParallelDraftStemStage:
             steering_scales=getattr(o.inputs, "steering_scales", None),
             page_row_indices=safe,
         )
+        gd = getattr(r.operations[0], "grammar_delivery", None) if getattr(r, "operations", ()) else None
+        if gd is not None:
+            publish_grammar_proposals(
+                o.inputs.row_slot_ids[:b],
+                o.inputs.row_generations[:b],
+                metadata.query_start_loc[:b],
+                metadata.lengths,
+                o.inputs.live_rows,
+                metadata.query_start_loc[b : b + 1],
+                proposal.drafts,
+                o.requests.generation,
+                o.requests.status,
+                gd.last_commit_seq,
+                gd.last_emitted_count,
+                gd.last_emitted_tokens,
+                gd.mailbox.device_view,
+                o.sequence,
+            )
 
         (
             metadata,
@@ -3198,6 +3237,8 @@ class _VerifyTailStage:
         )
 
         target_op, _, verify_op, commit_op = t.operations
+        gd = getattr(target_op, "grammar_delivery", None)
+        row_offsets = metadata.query_start_loc[:b] if gd is not None else None
         row_slots = o.inputs.row_slot_ids[:b]
         query_limits = o.inputs.query_lengths[:b]
         start_fn = None if t.context is None else getattr(t.context, "start", None)
@@ -3226,6 +3267,8 @@ class _VerifyTailStage:
             target_kwargs = {"raw_lse": raw_lse} if raw_lse is not None else {}
             if target_norm_stats is not None:
                 target_kwargs["norm_stats"] = target_norm_stats
+            if gd is not None:
+                target_kwargs["row_offsets"] = row_offsets
             if use_compact:
                 target_probabilities, target_valid, _ = target_op.run(
                     logits,
@@ -3300,7 +3343,8 @@ class _VerifyTailStage:
                 name: torch.empty(shape, dtype=dtype, device=logits.device)
                 for name, (shape, dtype) in verify_op.layout.items()
             }
-            target_op.run(target_scratch, logits.view(b, w, -1), candidates=drafts)
+            offset_kwargs = {"row_offsets": row_offsets} if gd is not None else {}
+            target_op.run(target_scratch, logits.view(b, w, -1), candidates=drafts, **offset_kwargs)
             acceptance = verify_op.run(
                 verify_scratch,
                 probabilities,
@@ -3601,6 +3645,7 @@ def _build_verify_or_packed_stages(
             getattr(decoder, "_host_rows_task", None) is not None,
             bool(getattr(decoder, "concatenated_feedback", False)),
             bool(getattr(decoder, "fused_feedback", False)),
+            bool(getattr(target, "operations", ()) and getattr(target.operations[0], "grammar_delivery", None) is not None),
             len(verify_r2_comp_layers),
             _layer_structural_signature(decoder.layers[0], in_mode="single", out_mode=l0_out_mode),
         )
@@ -3655,6 +3700,7 @@ def _build_verify_or_packed_stages(
             getattr(decoder, "_host_rows_task", None) is not None,
             bool(getattr(decoder, "concatenated_feedback", False)),
             bool(getattr(decoder, "fused_feedback", False)),
+            bool(getattr(target, "operations", ()) and getattr(target.operations[0], "grammar_delivery", None) is not None),
             len(verify_r2_comp_layers),
             _layer_structural_signature(decoder.layers[0], in_mode="single", out_mode=l0_out_mode),
         )
@@ -3800,6 +3846,7 @@ def _build_verify_or_packed_stages(
         getattr(decoder, "_host_rows_task", None) is not None,
         bool(getattr(decoder, "concatenated_feedback", False)),
         bool(getattr(decoder, "fused_feedback", False)),
+        bool(getattr(target, "operations", ()) and getattr(target.operations[0], "grammar_delivery", None) is not None),
         len(verify_r2_comp_layers),
         _layer_structural_signature(
             decoder.layers[last_idx],
@@ -4443,6 +4490,7 @@ def _suffix128_boundary_writes_and_stages(
         s_tok,
         last_in_mode,
         bool(gen.sample),
+        bool(gen.sample and getattr(getattr(gen, "completion", None), "grammar_delivery", None) is not None),
         gen.context is not None,
         bool(getattr(decoder, "compact_head", False)),
         bool(getattr(decoder, "compact_logits", False)),
@@ -5446,6 +5494,44 @@ def _rs_sel_rows(decoder, rs_carry_layout: _RowShardCarryLayout) -> int:
     return int(rs_carry_layout.half_tokens) if is_dcp else int(rs_carry_layout.shard_tokens)
 
 
+def _verify_wg_handoff_destination(
+    weight_handoff: list | None,
+    out_next_qb: tuple[torch.Tensor, torch.Tensor] | None,
+    out_next_woa: tuple[torch.Tensor, torch.Tensor] | None,
+) -> None:
+    """Fail closed during tracing when a row-sharded weight gather omits caller carry buffers."""
+    if weight_handoff is None:
+        return
+    if not weight_handoff:
+        if out_next_qb is not None or out_next_woa is not None:
+            raise RuntimeError(
+                "staged row-shard weight gather produced no handoff for caller carry buffers"
+            )
+        return
+    handoff = weight_handoff[0]
+    if out_next_qb is not None:
+        qb = getattr(handoff, "q_b", None)
+        qb_vals = getattr(getattr(qb, "weight", None), "values", None)
+        qb_sc_ok = True
+        if qb_vals is None and isinstance(qb, tuple) and len(qb) == 2:
+            qb_vals = qb[0]
+            qb_sc_ok = qb[1] is out_next_qb[1]
+        if qb_vals is not out_next_qb[0] or not qb_sc_ok:
+            raise RuntimeError(
+                "staged row-shard weight gather did not write q_b into caller out_next_qb carry buffer"
+            )
+    if out_next_woa is not None:
+        pending_wo = getattr(handoff, "pending_wo", None)
+        if pending_wo is None:
+            pending_wo = getattr(handoff, "pending_woa", None)
+        woa_vals = getattr(pending_wo, "woa_vals_out", None)
+        woa_sc = getattr(pending_wo, "woa_sc_out", None)
+        if woa_vals is not out_next_woa[0] or woa_sc is not out_next_woa[1]:
+            raise RuntimeError(
+                "staged row-shard weight gather did not write wo_a into caller out_next_woa carry buffer"
+            )
+
+
 class _RowShardStemStage:
     """Row-sharded DMA stem: ``batch.validate + batch.begin + embed + window_metadata + shard_inputs + L0``."""
 
@@ -5712,6 +5798,7 @@ class _RowShardStemStage:
             token_scale=token_scale,
             **layer0_kw,
         )
+        _verify_wg_handoff_destination(layer0_kw.get("weight_handoff"), out_next_qb, out_next_woa)
         _rs_store_outgoing(incoming, pre_mix, cf, out_mode=self.l0_out_mode)
 
         if defer_l15_publish:
@@ -5907,6 +5994,7 @@ class _RowShardLayerStage:
             token_scale=metadata.steering_scale,
             **layer_kw,
         )
+        _verify_wg_handoff_destination(layer_kw.get("weight_handoff"), out_next_qb, out_next_woa)
         _rs_store_outgoing(out_incoming, out_mix, cf, out_mode=self.out_mode)
 
         if new_selection is not None and isinstance(new_selection[0], tuple):
@@ -6109,6 +6197,11 @@ class _RowShardEngramPairStage:
             token_scale=metadata.steering_scale,
             **kw_a,
         )
+        _verify_wg_handoff_destination(
+            kw_a.get("weight_handoff"),
+            kw_a.get("out_next_qb"),
+            kw_a.get("out_next_woa"),
+        )
 
         kw_b: dict[str, object] = {
             "out_mlp_a": cf["mlp_a"],
@@ -6171,6 +6264,11 @@ class _RowShardEngramPairStage:
             image_mask=image_mask,
             token_scale=metadata.steering_scale,
             **kw_b,
+        )
+        _verify_wg_handoff_destination(
+            kw_b.get("weight_handoff"),
+            kw_b.get("out_next_qb"),
+            kw_b.get("out_next_woa"),
         )
         _rs_store_outgoing(out_incoming, out_mix, cf, out_mode=self.out_mode_b)
 
@@ -6646,6 +6744,7 @@ class StagedRowShardPrefillForward(_StagedForwardBase):
                 self._suffix_meta_layout.tokens,
                 getattr(decoder.table_requests, "lookahead_inputs", None) is not None,
                 bool(getattr(decoder, "defer_l15_engram_publish", False)),
+                bool(gen.sample and getattr(gen.batch.requests, "grammar_delivery", None) is not None),
                 getattr(decoder, "vision", None) is not None,
                 suffix_carry_layout.schema_key,
                 suffix_has_sel,

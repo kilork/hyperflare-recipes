@@ -80,7 +80,6 @@ from ignition.preparation.model import PreparedModel
 from ignition.preparation.rank_group import minimum_across_ranks
 from ignition.preparation.scratch import ScratchArena
 from ignition.preparation.tuning import RecordedPreparationSession, with_autotune_effort
-from ignition.preparation.tuning_replicas import TuningReplica
 from ignition.progress import phase
 
 from .frontend import chat_template_asset
@@ -89,7 +88,7 @@ from .contract import VISION_FRONTEND, prepare as prepare_contract
 from .decoder import PreparedDecoder, Scratch, SoftcappedResume
 from .pool import ContinuationPool, continuation_layout, page_bytes, resolve_kv_dtype
 from .speculative import PreparedContext, PreparedMixedRound, PreparedRound
-from .vision import PreparedVision, VisionMetadata, VisionScratch
+from .vision import VISION_TOWER_REQUIREMENT, PreparedVision, VisionMetadata, VisionScratch
 from .vision_state import FEATURES, PATCH_CAPACITIES, PreparedVisionGeneration, VisionInputs
 from .weights import ModelWeights
 from .recipe import Gemma4Parameters, RECIPE
@@ -178,6 +177,10 @@ class PreparationConfig(BasePreparationConfig):
     @property
     def decode_tokens(self):
         return max((b * w for b, w in self.speculative_shapes), default=request_capacity(self.max_active))
+
+    @property
+    def token_capacity(self) -> int:
+        return max(self.prefill_chunk_size, self.packed_prefill_max_tokens, self.decode_tokens, self.mixed_max_tokens)
 
     @property
     def all_reduce_tokens(self) -> int:
@@ -289,15 +292,13 @@ def _collective_runtimes(
     """Allocate rank collectives, sizing single-host one-shot channels from actual callers."""
     if group is None:
         return None, None, None
-    decode_tokens = config.decode_tokens
-    tokens = max(config.prefill_chunk_size, decode_tokens, config.mixed_max_tokens)
     if coordinator is not None and coordinator.spans_hosts:
         gather_bytes = sample_rows * local_vocab * 2
         runtime = create_roce_runtime(
             group,
             device,
-            max_tokens=decode_tokens,
-            pipe_tokens=tokens,
+            max_tokens=config.decode_tokens,
+            pipe_tokens=config.token_capacity,
             hidden_size=hidden,
             gather_bytes=gather_bytes,
             ring=config.roce_ring,
@@ -348,9 +349,6 @@ def _collective_runtimes(
 def prepare_rank(snapshot, config, *, rank=0, group=None, progress=None, core_storage=None):
     from .recipe import RECIPE
 
-    if config.packed_prefill or config.mixed_prefill:
-        raise ValueError("Gemma 4 circular sliding-window KV does not support --packed-prefill or --mixed-prefill")
-
     snapshot = Path(snapshot).resolve()
     shard = TensorParallelShard(rank, 1 if config.devices is None else len(config.devices))
     if (shard.world_size > 1) != (group is not None):
@@ -398,10 +396,7 @@ def prepare_rank(snapshot, config, *, rank=0, group=None, progress=None, core_st
 
         release_page_cache(manifest.shard_paths)
     if not (config.language_model_only or config.image_concurrency == 0) and weights.vision is None:
-        raise ValueError(
-            "Gemma 4 vision requires a checkpoint carrying the 27-layer 1152-dim standardized vision tower; "
-            "pass --language-model-only for text-only export"
-        )
+        raise ValueError(f"{VISION_TOWER_REQUIREMENT}; pass --language-model-only for text-only export")
     if weights.vision is not None:
         needed = VISION_FRONTEND["image_tokens"]["span"]["max_tokens"]
         if config.prefill_chunk_size < needed:
@@ -420,9 +415,8 @@ def prepare_rank(snapshot, config, *, rank=0, group=None, progress=None, core_st
     if snapshots < 1:
         raise ValueError("snapshot budget must hold a complete Gemma 4 continuation")
     slots, blocks = request_capacity(config.max_active), effective_context // PAGE_TOKENS
-    decode_tokens = config.decode_tokens
-    tokens = max(config.prefill_chunk_size, decode_tokens, config.mixed_max_tokens)
-    sample_rows = max(decode_tokens, config.packed_prefill_max_batch, config.mixed_max_samples)
+    tokens = config.token_capacity
+    sample_rows = max(config.decode_tokens, config.packed_prefill_max_batch, config.mixed_max_samples)
     state_rows = slots + snapshots
     prep_pages = config.prefill_chunk_size // PAGE_TOKENS + 2 * slots
     # Development serving keeps this bounded cache; exported cores size KV from the serving host's memory.
@@ -608,7 +602,10 @@ def prepare_rank(snapshot, config, *, rank=0, group=None, progress=None, core_st
 
             vision_scratch_pool = nullcontext() if core_storage is None else core_storage.scratch_pool()
             with vision_scratch_pool:
-                vision_scratch = VisionScratch.allocate(max(PATCH_CAPACITIES), device, text_hidden=weights.config.hidden)
+                vision_scratch = VisionScratch.allocate(
+                    max(PATCH_CAPACITIES), device, text_hidden=weights.config.hidden,
+                    vision_config=weights.config.vision_config,
+                )
             vision_config = Gemma4VisionConfig.from_dict(weights.config.vision_config)
             text_config = Gemma4TextConfig.from_dict(weights.config.text)
             for capacity in reversed(PATCH_CAPACITIES):
@@ -801,7 +798,8 @@ def prepare_rank(snapshot, config, *, rank=0, group=None, progress=None, core_st
                     blocks,
                     device,
                     samples=sample_count,
-                    max_query_tokens=prefill_tokens,
+                    max_query_tokens=max(prefill_tokens, width),
+                    mixed_decode_width=width,
                 )
                 scratch = Scratch.allocate(
                     mixed_tokens,

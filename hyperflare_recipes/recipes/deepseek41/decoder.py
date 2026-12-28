@@ -10790,6 +10790,27 @@ def configure_engram_side(
 # ---------------------------------------------------------------------------
 
 
+def resolve_fused_feedback(
+    *,
+    concatenated_feedback: bool,
+    mode: str,
+    aux_layers: tuple[int, ...],
+    world: int,
+    auxiliary_tokens: int,
+    device: torch.device,
+) -> bool:
+    """Return whether verify graphs fuse the three-tap 4-stream BF16 residual mean."""
+    return (
+        concatenated_feedback
+        and mode == "verify"
+        and len(aux_layers) == 3
+        and world in (2, 3)
+        and auxiliary_tokens < POST_PRE_INPLACE_MIN_TOKENS
+        and device.type == "cuda"
+        and torch.cuda.get_device_capability(device) in ((12, 0), (12, 1))
+    )
+
+
 class PreparedDecoder:
     host_rows = None
     packing = None
@@ -10943,7 +10964,7 @@ class PreparedDecoder:
             raise ValueError("DeepSeek V4.1 DCP supports Target + DSpark only; DFly2 is unsupported")
         if self.dfly2_indices:
             self.aux_layers = ()
-            self.index_capture_layers = weights.config.draft.index_capture_layers
+            self.index_capture_layers = weights.config.draft.target_index_layers
             if self.packing is not None and any(layer < decoder_start for layer in self.index_capture_layers):
                 raise ValueError("bounded decoder feedback requires DFly2 index capture layers at or after its boundary")
             self.auxiliary_shape = (
@@ -10976,14 +10997,13 @@ class PreparedDecoder:
             and bool(self.aux_layers)
             and all(layer < len(weights.layers) for layer in self.aux_layers)
         )
-        self.fused_feedback = (
-            self.concatenated_feedback
-            and mode == "verify"
-            and len(self.aux_layers) == 3
-            and world in (2, 3)
-            and self.auxiliary_shape[0] < POST_PRE_INPLACE_MIN_TOKENS
-            and metadata.positions.is_cuda
-            and torch.cuda.get_device_capability(metadata.positions.device) == (12, 0)
+        self.fused_feedback = resolve_fused_feedback(
+            concatenated_feedback=self.concatenated_feedback,
+            mode=mode,
+            aux_layers=self.aux_layers,
+            world=world,
+            auxiliary_tokens=self.auxiliary_shape[0],
+            device=metadata.positions.device,
         )
         self.safe_tokens = torch.zeros_like(metadata.token_ids) if self.vision is not None else metadata.token_ids
         self.host_rows = (
@@ -11744,7 +11764,7 @@ class PreparedDecoder:
                 kv_runtime=layer_kv_runtime,
                 engram_min_gather_chunks=engram_min_chunks,
                 incoming_post=incoming_post,
-                dfly_target_layer=index if self.dfly2_indices else None,
+                dfly_target_layer=None,
                 shard_attention_scratch=roce_attn_scratch if layer_row_shard_roce_attn else None,
                 window_target=roce_window_target if layer_row_shard_roce_attn else None,
                 steering=None if getattr(weights, "steering", None) is None else weights.steering.layers.get(index),

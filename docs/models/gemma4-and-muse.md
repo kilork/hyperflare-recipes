@@ -6,15 +6,27 @@
   128-token pages, default concurrency 4 (max 64), 4,096-token prefill chunks,
   `--prompt-logprobs`, and
   `SamplingDefaults(temperature=1.0, top_p=0.95, top_k=64)`:
-  - Vision enabled by default (`--image-concurrency` up to `max_concurrency`,
-    or `--language-model-only` to drop the vision tower and reclaim KV capacity):
-    `gemma-4-26b-a4b` (48.1 GiB), `gemma-4-26b-a4b-nvfp4` (`nvidia/`, 17.5 GiB),
-    `gemma-4-31b` (58.3 GiB), `gemma-4-31b-nvfp4` (`nvidia/`, 30.4 GiB).
-  - Text-only by default (16-layer clipped-linear `E2B`/`E4B` and unified `12B`
-    vision towers are not yet parameterized; `--image-concurrency` is rejected):
-    `gemma-4-e2b` (9.5 GiB), `gemma-4-e4b` (14.9 GiB), `gemma-4-e4b-nvfp4`
-    (`unsloth/`, 7.6 GiB), `gemma-4-12b` (22.3 GiB), `gemma-4-12b-nvfp4`
-    (`unsloth/`, 8.7 GiB).
+  - Vision enabled by default: `gemma-4-e2b` (9.5 GiB), `gemma-4-e4b`
+    (14.9 GiB), `gemma-4-e4b-nvfp4` (`unsloth/`, 7.6 GiB), `gemma-4-26b-a4b`
+    (48.1 GiB), `gemma-4-26b-a4b-nvfp4` (`nvidia/`, 17.5 GiB), `gemma-4-31b`
+    (58.3 GiB), `gemma-4-31b-nvfp4` (`nvidia/`, 30.4 GiB). Set
+    `--image-concurrency` up to `max_concurrency` or use `--language-model-only`
+    to omit the tower and reclaim KV capacity.
+  - Text-only: `gemma-4-12b` (22.3 GiB) and `gemma-4-12b-nvfp4` (`unsloth/`,
+    8.7 GiB). The unified tower (`gemma4_unified_vision`) is not implemented;
+    these checkpoints reject `--image-concurrency`.
+- **Vision preparation:** E2B and E4B use a 16-block, 768-dimensional BF16
+  tower with checkpoint clipping bounds before and after each attention and
+  MLP projection. Pooled features go directly to the multimodal embedder, and
+  text attention stays causal (`use_bidirectional_attention` is unset) while
+  per-layer input embeddings look up `pad_token_id` at image positions and
+  project the injected image features. The 27-block, 1,152-dimensional 26B-A4B
+  and 31B towers instead standardize pooled features, do not clip projections,
+  and apply bidirectional image-span attention. On SM120, `gemma-4-e2b` passes
+  real-checkpoint Hugging Face encoder parity, `ignition export` (`35` graphs
+  including `5` vision graphs), and live `flare run` multimodal serving;
+  real-checkpoint qualification for `gemma-4-e4b` and `gemma-4-e4b-nvfp4`
+  remains open.
 - **Speculation:** Rectangular verification defaulting to 5 drafts (max 7) with
   `google/gemma-4-*-it-assistant` (pinned in
   `hyperflare_recipes/recipes/gemma4/config.py`, or local `assistant/`
@@ -33,8 +45,13 @@
   reducing fixed-memory paged-KV token and snapshot-slot capacity by ~51%
   (on 31B NVFP4 TP1 at ~62.8 GiB cache: `6,108` pages / `781,824` tokens /
   `75` snapshot slots in BF16 vs `12,544` / `1,605,632` / `154` in FP8).
-  `--packed-prefill` and `--mixed-prefill` are rejected with circular
-  sliding-window KV; `--native-dense-activations` remains available.
+  `--packed-prefill` batches short text prompts. `--mixed-prefill` combines
+  one text prompt with decode or Assistant verification. Each request stages
+  its own sliding window. Verification commits the entire prompt and only
+  the accepted input prefix for each decode request. Both flags are opt-in;
+  SM120 packed and mixed sliding parity and rollback tests pass, while
+  exported-core serving remains unqualified. Image prompts and
+  prompt scoring use single-request prefill.
 - **Checkpoint admission:** Nonempty `baseten_modeling_overrides` are rejected
   during replacement resolution and configuration validation. The causal recipe
   does not support slot-decision or other custom modeling semantics.
@@ -104,6 +121,23 @@
   supports recipient headers (`self` reasoning, `commentary`/`user` content),
   ATEM tool calls, and `low`, `medium`, `high`, or `xhigh` reasoning effort
   (default `xhigh`).
+- **Runtime steering (`--steering-sidecar PATH`):** Loads a Flare Schema-v2
+  safetensors sidecar (`format = "flare-runtime-steering-v2"`, rank 1..3
+  orthonormal `basis` `[R, 6656]`, scalar or `[R]` `strength` in `[0, 2]`,
+  optional `post_o_proj` `read_basis` `[R, 6656]`; `pre_o_proj` is not
+  implemented) indexed by decoder layer `0..51` and applies
+  `project_subspace_steering` to each active layer's post-MLP block residual
+  output before DFlash2 context capture. Per-request
+  `core_parameters.steering_scale` in `[0.0, 1.0]` defaults to `0.0` (bit-exact
+  passthrough), isolates prefix caches across scales, and hashes the sidecar
+  under `muse_glimmer.steering_sidecar_sha256` (`ParameterScope.TARGET_WEIGHT`)
+  so `--reuse-weights` never mixes unsteered and steered cores. SM120 TP1
+  qualification covers CPU contract/decoder/manifest tests, SM120 CUDA parity,
+  CUDA Graph replay, `torch.compile(fullgraph=True)`, compiled
+  `ignition export`, `--reuse-weights` mismatch/match verification, and live
+  `flare run` serving (`0.0` bit-exact parity, active `0.5`/`1.0` and mixed-scale
+  concurrent batch isolation, prefix-cache isolation, and multimodal vision);
+  two-host TP2 and SM103/SM121 remain tracked in `docs/TODO.txt`.
 
 ## `muse_spark` (`muse-spark-open-nvfp4`)
 

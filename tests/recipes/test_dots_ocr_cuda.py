@@ -14,7 +14,8 @@ import pytest
 import torch
 import torch.nn.functional as F
 
-from b12x._lib.utils.device import get_active_sm_count, track_capture_min_compute_sms
+from b12x._lib.utils.device import track_capture_min_compute_sms
+from b12x.preparation import get_active_sm_count
 from b12x.quantization import mxfp8
 from b12x.quantization.mxfp8 import quantize_mxfp8_rows_torch
 from hyperflare_recipes.recipes.dots_ocr import cute_decode_megakernel as mg
@@ -615,8 +616,8 @@ def test_vision_sm120_fp8_attn_prewarm_and_parity():
 
     device = torch.device("cuda", 0)
     torch.cuda.set_device(device)
-    if torch.cuda.get_device_capability(device) != (12, 0):
-        pytest.skip("SM120 FP8 ragged FMHA requires compute capability 12.0")
+    if torch.cuda.get_device_capability(device) not in ((12, 0), (12, 1)):
+        pytest.skip("SM120/SM121 FP8 ragged FMHA requires compute capability 12.0 or 12.1")
 
     # 1. Verify precompile_all(..., include_fp8_vit=True) warms the exact cached kernel used at serve time.
     compile_sm120_fmha_fp8_ragged_kernel.cache_clear()
@@ -670,3 +671,72 @@ def test_vision_sm120_fp8_attn_prewarm_and_parity():
     after_runs = compile_sm120_fmha_fp8_ragged_kernel.cache_info()
     assert after_runs.misses == after_prewarm.misses == 1
     assert after_runs.hits >= after_prewarm.hits + 3
+
+
+def test_vision_sm120_fp8_attn_cuda_graph_replay():
+    """Verify multi-sequence Dots.OCR FP8 ViT attention CUDA Graph replay on SM120/SM121."""
+    device = torch.device("cuda", 0)
+    torch.cuda.set_device(device)
+    if torch.cuda.get_device_capability(device) not in ((12, 0), (12, 1)):
+        pytest.skip("SM120/SM121 FP8 ragged FMHA requires compute capability 12.0 or 12.1")
+
+    precompile_cute_kernels(device, max_pos=512, include_mxfp8=True, include_fp8_vit=True)
+    seq_lens = (128, 192, 192)
+    cap = sum(seq_lens)
+    cu = torch.tensor([0, 128, 320, 512], dtype=torch.int32, device=device)
+
+    def make_inputs(seed: int):
+        gen = torch.Generator(device=device).manual_seed(seed)
+        qkv = (0.3 * torch.randn((cap, 4608), generator=gen, device=device)).to(torch.bfloat16)
+        positions = torch.randint(0, 32, (cap, 2), generator=gen, device=device, dtype=torch.int64)
+        inv_freq = 1.0 / (10000.0 ** (torch.arange(0, 64, 2, dtype=torch.float32, device=device) / 64.0))
+        angles = torch.cat([positions[:, 0:1].float() * inv_freq, positions[:, 1:2].float() * inv_freq], dim=-1)
+        return qkv, angles.cos().contiguous(), angles.sin().contiguous()
+
+    qkv, cos, sin = make_inputs(2101)
+    q_fp8 = torch.empty((cap, 12, 128), dtype=torch.float8_e4m3fn, device=device)
+    k_fp8 = torch.empty((cap, 12, 128), dtype=torch.float8_e4m3fn, device=device)
+    v_fp8 = torch.empty((cap, 12, 128), dtype=torch.float8_e4m3fn, device=device)
+    out = torch.full((cap, 12, 128), float("nan"), dtype=torch.bfloat16, device=device)
+
+    def run():
+        cute_vision_qkv_rope_split_fp8(qkv, cos, sin, q_fp8, k_fp8, v_fp8)
+        cute_vision_sm120_fp8_attn(q_fp8, k_fp8, v_fp8, cu, out, max(seq_lens))
+
+    run()
+    torch.cuda.synchronize(device)
+    assert torch.isfinite(out).all()
+
+    out.fill_(float("nan"))
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        run()
+    torch.cuda.synchronize(device)
+
+    qkv2, cos2, sin2 = make_inputs(2102)
+    qkv.copy_(qkv2)
+    cos.copy_(cos2)
+    sin.copy_(sin2)
+    out.fill_(float("nan"))
+    torch.cuda.synchronize(device)
+
+    alloc_before = torch.cuda.memory_stats(device).get("allocation.all.allocated", 0)
+    mem_before = torch.cuda.memory_allocated(device)
+    graph.replay()
+    torch.cuda.synchronize(device)
+    assert torch.cuda.memory_stats(device).get("allocation.all.allocated", 0) == alloc_before
+    assert torch.cuda.memory_allocated(device) == mem_before
+    assert torch.isfinite(out).all()
+
+    offset = 0
+    for seq_len in seq_lens:
+        end = offset + seq_len
+        q_ref = (q_fp8[offset:end].float() / VISION_FP8_QK_SCALE).transpose(0, 1).unsqueeze(0)
+        k_ref = (k_fp8[offset:end].float() / VISION_FP8_QK_SCALE).transpose(0, 1).unsqueeze(0)
+        v_ref = (v_fp8[offset:end].float() / VISION_FP8_V_SCALE).transpose(0, 1).unsqueeze(0)
+        ref = F.scaled_dot_product_attention(q_ref, k_ref, v_ref, is_causal=False)[0].transpose(0, 1)
+        cos_sim = F.cosine_similarity(out[offset:end].float().flatten(), ref.flatten(), dim=0).item()
+        max_diff = (out[offset:end].float() - ref).abs().max().item()
+        assert cos_sim > 0.999, f"slice [{offset}:{end}]: cosine={cos_sim}, max_diff={max_diff}"
+        assert max_diff < 0.08, f"slice [{offset}:{end}]: max_diff={max_diff}"
+        offset = end

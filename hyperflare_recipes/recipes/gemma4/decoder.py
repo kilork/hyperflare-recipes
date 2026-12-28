@@ -298,7 +298,7 @@ def staged_image_sliding_spans(
 
 class PreparedDecoder:
     sample: bool = True
-    mode: str = "prefill"
+    defer_sliding: bool = False
 
     def __init__(
         self,
@@ -318,9 +318,15 @@ class PreparedDecoder:
         scoring=None,
         sample: bool = True,
         vision=None,
+        defer_sliding: bool | None = None,
     ):
         if not sample and mode != "prefill":
             raise ValueError("Gemma 4 non-sampling decoder requires prefill mode")
+        self.defer_sliding = mode == "verify" if defer_sliding is None else bool(defer_sliding)
+        if self.defer_sliding and mode not in ("verify", "extend"):
+            raise ValueError("deferred circular sliding KV commits require verify or extend mode")
+        if mode == "verify" and not self.defer_sliding:
+            raise ValueError("verify mode requires deferred circular sliding KV commits")
         self.weights = weights
         self.scratch = scratch
         self.metadata = metadata
@@ -329,7 +335,6 @@ class PreparedDecoder:
         self.mode = mode
         self.auxiliary = None
         self.vision = vision if mode == "prefill" else None
-        self.image_token = None if self.vision is None else self.vision.image_token
         config = weights.config
         self.config = config
         self.eps = config.rms_norm_eps
@@ -401,7 +406,7 @@ class PreparedDecoder:
                     cache_metadata=self.cache_metadata,
                     unit_scale=unit_scale,
                     k_descale=descale,
-                    image_token=self.image_token,
+                    image_token=self.image_attention_token,
                 )
             )
 
@@ -439,6 +444,12 @@ class PreparedDecoder:
         self.metadata = self.cache_metadata = None
         self.ple_token_ids = self.ple_tok_raw = self.ple_proj_raw = None
 
+    @property
+    def image_attention_token(self) -> int | None:
+        if self.vision is not None and self.config.text.get("use_bidirectional_attention") == "vision":
+            return self.vision.image_token
+        return None
+
     def release_outputs(self):
         self.scratch = None
 
@@ -461,15 +472,25 @@ class PreparedDecoder:
         vision = self.vision
         if vision is not None:
             vision.inject(m, hidden)
+        if self.image_attention_token is not None:
             staged_positions, staged_image_span_end, row_request = staged_image_sliding_spans(
                 m.token_ids, m.positions, m.starts, m.query_start_loc,
-                self.image_token, self.config.sliding_window,
+                self.image_attention_token, self.config.sliding_window,
             )
 
         ple_inputs = None
         if self.ple_embedding is not None:
-            valid_ple = (m.token_ids >= 0) & (m.token_ids < self.config.ple_vocabulary)
-            ple_ids = torch.where(valid_ple, m.token_ids, 0)
+            ple_ids = m.token_ids
+            if vision is not None:
+                # Image rows project the injected features but use the pad token for PLE identity.
+                pad_token_id = self.config.text.get("pad_token_id")
+                ple_ids = torch.where(
+                    ple_ids == vision.image_token,
+                    0 if pad_token_id is None else pad_token_id,
+                    ple_ids,
+                )
+            valid_ple = (ple_ids >= 0) & (ple_ids < self.config.ple_vocabulary)
+            ple_ids = torch.where(valid_ple, ple_ids, 0)
             ple_tok = (self.ple_embedding(token_ids=ple_ids, num_rows=m.live_counts[:1]) * self.ple_embed_scale).view(
                 tokens, self.config.num_layers, self.config.ple_dim
             )
@@ -480,7 +501,7 @@ class PreparedDecoder:
             ple_inputs = (ple_proj + ple_tok) * self.ple_combine_scale
 
         sliding_donor = []
-        deferred_sliding = [] if self.mode == "verify" else None
+        deferred_sliding = [] if self.defer_sliding else None
         for index, layer in enumerate(self.layers):
             cos, sin = (sliding_cos, sliding_sin) if layer.is_sliding else (full_cos, full_sin)
             ple_layer = None if ple_inputs is None else ple_inputs[:, index, :]

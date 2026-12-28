@@ -6,7 +6,8 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
+import hashlib
 import json
 from pathlib import Path
 from types import MappingProxyType
@@ -116,9 +117,39 @@ class MuseGlimmerParameters(RecipeParameters):
              " VRAM for KV cache; the default keeps native quantized vision weights on the GPU",
         status_label=lambda v: "host-mapped vision" if v else None,
     )
+    steering_sidecar: str | None = param(
+        None,
+        flag="--steering-sidecar",
+        metavar="PATH",
+        value_type=str,
+        group="advanced options",
+        scope=ParameterScope.COMBINE,
+        help=(
+            "path to a Flare Schema-v2 safetensors steering sidecar (rank 1..3 orthonormal directions,"
+            " scalar or vector strength in [0, 2], optional post_o_proj read_basis; pre_o_proj is not"
+            " implemented) applied to Muse-Glimmer post-MLP block residual outputs and scaled per"
+            " request by core_parameters.steering_scale in [0, 1]"
+        ),
+        status_label=lambda v: f"steering sidecar ({Path(v).name})" if v else None,
+    )
+    _pinned_steering_digests: dict[str, str] | None = field(
+        default=None,
+        repr=False,
+        compare=False,
+        hash=False,
+    )
 
     def _host_maps_vision(self) -> bool:
         return self.host_vision and self.vision is not None and not self.vision.language_model_only
+
+    def __post_init__(self) -> None:
+        if self.steering_sidecar is None:
+            object.__setattr__(self, "_pinned_steering_digests", None)
+        else:
+            if not isinstance(self.steering_sidecar, str) or not self.steering_sidecar.strip():
+                raise ValueError("steering_sidecar must be None or a non-empty path string")
+            if self._pinned_steering_digests is None:
+                object.__setattr__(self, "_pinned_steering_digests", {})
 
     def validate(self, context: ParameterContext) -> None:
         super().validate(context)
@@ -129,6 +160,10 @@ class MuseGlimmerParameters(RecipeParameters):
                 "--host-vision requires discrete GPU memory; unified-memory GPUs do not gain capacity "
                 "when vision weights expand to host-mapped BF16"
             )
+        if self.steering_sidecar is not None:
+            sidecar_path = Path(self.steering_sidecar).expanduser()
+            if not sidecar_path.is_file():
+                raise UsageError(f"--steering-sidecar file does not exist: {sidecar_path}")
 
     def adjust_rank_costs(self, costs: Any, context: ParameterContext) -> Any:
         if self._host_maps_vision():
@@ -140,6 +175,33 @@ class MuseGlimmerParameters(RecipeParameters):
             if getattr(costs, "vision_bytes", 0) > 0:
                 costs = replace(costs, vision_bytes=_VISION_UPLOAD_BYTES)
         return super().adjust_rank_costs(costs, context)
+
+    def pinned_steering_sidecar_sha256(self) -> str | None:
+        """Return and pin the SHA-256 hex digest of --steering-sidecar for this plan."""
+        if self.steering_sidecar is None:
+            return None
+        key = self.steering_sidecar
+        digests = self._pinned_steering_digests
+        if digests is None:
+            digests = {}
+            object.__setattr__(self, "_pinned_steering_digests", digests)
+        digest = digests.get(key)
+        if digest is None:
+            path = Path(self.steering_sidecar).expanduser()
+            try:
+                with path.open("rb") as sidecar:
+                    digest = hashlib.file_digest(sidecar, "sha256").hexdigest()
+            except OSError as exc:
+                raise UsageError(f"failed to read --steering-sidecar file {path}: {exc}") from exc
+            digests[key] = digest
+        return digest
+
+    def manifest_parameters(self, context: ParameterContext):
+        entries = list(super().manifest_parameters(context))
+        digest = self.pinned_steering_sidecar_sha256()
+        if digest is not None:
+            entries.append(("muse_glimmer.steering_sidecar_sha256", ParameterScope.TARGET_WEIGHT, digest))
+        return entries
 
 
 def inspect_replacement(metadata, replacement):
@@ -204,6 +266,8 @@ def prepare(
                     allow_patterns=SINGLE_FILE_DRAFT_ALLOW_PATTERNS,
                 )
             )
+    if isinstance(plan.parameters, MuseGlimmerParameters):
+        plan.parameters.pinned_steering_sidecar_sha256()
     config = PreparationConfig(
         draft_snapshot=draft_snapshot,
         draft_is_embedded=draft_is_embedded,

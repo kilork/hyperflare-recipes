@@ -134,21 +134,26 @@ independently without a shared model framework:
   uncapped scalar for rank-2 v1 files.
   [Mistral 5](models/mistral.md#runtime-steering) applies schema-v2
   `post_o_proj` steering across all post-reduction dense residual writers in
-  each selected fused backbone block (`0..len(blocks)-1`). Declare the sidecar
+  each selected fused backbone block (`0..len(blocks)-1`).
+  [Muse Glimmer](models/gemma4-and-muse.md#muse_glimmer-muse-glimmer-15-30b-nvfp4)
+  applies schema-v2 `post_o_proj` steering to post-MLP block residual outputs
+  across selected layers (`0..51`). Declare the sidecar
   tensors as weights
   and include the file digest in target weight identity so a rebuild cannot
   reuse different directions from the same path.
   `grammar_delivery.py` (`attach_recipe_grammar_delivery`,
   `resolve_grammar_delivery`, `grammar_delivery_enabled`) sizes
   `max_packed_rows` across recipe speculative shape catalogs and attaches
-  asynchronous in-graph grammar delivery onto `DeviceRequestState`; single-rank
-  recipes that already allocate a `ReadinessTimings` table (such as `qwen38`
-  PLE/Tether PLE and `deepseek41` Engram) reserve a disjoint `readiness_interval`
-  for grammar readiness. Pass `shard=shard` uniformly across recipe bootstraps
-  so multi-rank exports (`shard.world_size > 1`) omit
-  `Execution.grammar_delivery` (and any extra readiness interval) and stay on
-  synchronous grammar delivery, matching Helios's single-rank
-  `grammar_delivery` topology contract.
+  asynchronous in-graph grammar delivery onto `DeviceRequestState` across
+  single-rank, single-host multi-rank TP (up to 16 local ranks), and multi-host
+  TP topologies; recipes that already allocate a `ReadinessTimings` table (such
+  as `qwen38` PLE/Tether PLE and `deepseek41` Engram) reserve a disjoint
+  `readiness_interval` for grammar readiness on every rank. Pass `shard=shard`
+  uniformly across recipe bootstraps so every tensor-parallel rank emits an
+  identical `Execution.grammar_delivery` descriptor and matching per-graph
+  flags for Helios's cross-rank topology validation (multi-rank cores
+  require Helios at or after `NVIDIA/hyperflare-inference#1364`, commit
+  `e3fd1a29`).
 - **Mixed rank catalogs during TP tuning:** When ranks hold unequal local
   catalogs on identical devices with matching scratch limits,
   `RecordedPreparationSession._mixed_tuning_batches` exchanges dependency-closed
