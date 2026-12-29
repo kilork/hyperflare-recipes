@@ -92,6 +92,23 @@ def apply_rope_inverse(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) ->
     return _apply_rope_tail(x, cos, sin, inverse=True)
 
 
+def quantize_cache_fp8(values: torch.Tensor, block_size: int = 32) -> torch.Tensor:
+    """Bit-exact block-32 E4M3 cache quantization with ceiling UE8M0 power-of-two scale."""
+    channels = values.shape[-1]
+    pad = -channels % block_size
+    src = F.pad(values, (0, pad)) if pad else values
+    grouped = src.float().unflatten(-1, (-1, block_size))
+    maximum = grouped.abs().amax(-1, keepdim=True)
+    val = maximum.clamp_min(1e-4) * (1.0 / 448.0)
+    bits = val.contiguous().view(torch.int32)
+    exponent = (bits >> 23) & 255
+    increment = (bits & ((1 << 23) - 1)) != 0
+    scale = ((exponent + increment.to(torch.int32)) << 23).view(torch.float32)
+    rounded = (grouped / scale).clamp(-448.0, 448.0).to(torch.float8_e4m3fn).float()
+    out = (rounded * scale).flatten(-2).to(values.dtype)
+    return out[..., :channels] if pad else out
+
+
 def position_cos_sin(
     positions: torch.Tensor,
     cos_table: torch.Tensor,
@@ -178,15 +195,20 @@ def hc_head_collapse(
 def sqrtsoftplus_topk(
     x: torch.Tensor,
     gate_weight: torch.Tensor,
-    gate_bias: torch.Tensor,
+    correction_bias: torch.Tensor | None,
     *,
     top_k: int,
     routed_scaling_factor: float = 1.5,
+    renormalize: bool = True,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    logits = F.linear(x.float(), gate_weight.float(), gate_bias.float())
+    """DeepSeek-V4.1 routing: sqrt(softplus(logits)), bias only for selection."""
+    logits = F.linear(x.float(), gate_weight.float())
     scores = F.softplus(logits).sqrt()
-    vals, ids = torch.topk(scores, top_k, dim=-1)
-    vals = vals / (vals.sum(dim=-1, keepdim=True) + 1e-20)
+    choice = scores if correction_bias is None else scores + correction_bias.float()
+    ids = torch.topk(choice, top_k, dim=-1, sorted=False)[1]
+    vals = scores.gather(-1, ids)
+    if renormalize:
+        vals = vals / (vals.sum(dim=-1, keepdim=True) + 1e-20)
     return (vals * routed_scaling_factor).to(x.dtype), ids
 
 
@@ -220,9 +242,10 @@ def shared_kv_attention(
     scores[..., :win_w] = scores[..., :win_w].masked_fill(
         ~win_visible.view(bs, 1, 1, win_w), float("-inf")
     )
-    scores[..., win_w : win_w + glob_w] = scores[..., win_w : win_w + glob_w].masked_fill(
-        ~glob_visible.view(bs, 1, 1, glob_w), float("-inf")
-    )
+    if glob_visible is not None:
+        scores[..., win_w : win_w + glob_w] = scores[..., win_w : win_w + glob_w].masked_fill(
+            ~glob_visible.view(bs, 1, 1, glob_w), float("-inf")
+        )
     block_scores = scores[..., win_w + glob_w :]
     if causal_block:
         mask = torch.triu(

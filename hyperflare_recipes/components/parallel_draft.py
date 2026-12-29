@@ -600,10 +600,21 @@ class PreparedParallelDraftRound:
             if (self.point_mass_proposal or not self.deferred_vocab_norm)
             else torch.zeros(self.draft_norm_stats_shape, dtype=torch.float32, device=device)
         )
-        self.distribution_confidence = (self.vocabulary_parallel and self.draft is not None
-                                        and getattr(o.weights.draft, "confidence_head", None) is None)
-        self.draft_confidence = (torch.zeros((b, w - 1), dtype=torch.float32, device=device)
-                                 if self.distribution_confidence else None)
+        self.uniform_draft_confidence = bool(
+            self.draft is not None and getattr(self.draft, "uniform_distribution_confidence", False)
+        )
+        self.distribution_confidence = bool(
+            self.draft is not None and (
+                (self.vocabulary_parallel and getattr(o.weights.draft, "confidence_head", None) is None)
+                or self.uniform_draft_confidence
+            )
+        )
+        self.draft_confidence = (
+            (torch.ones if self.uniform_draft_confidence else torch.zeros)(
+                (b, w - 1), dtype=torch.float32, device=device
+            )
+            if self.distribution_confidence else None
+        )
         self.valid = torch.zeros((b, w - 1), dtype=torch.bool, device=device)
         self.seed, self.offset, self.base_offset, self.sampled = (
             torch.zeros_like(self.before) for _ in range(4)
@@ -1376,8 +1387,12 @@ class PreparedParallelDraftRound:
                              if (self.vocabulary_parallel and not deferred_norm) else None)
         draft_norm_stats = (torch.empty(self.draft_norm_stats_shape, dtype=torch.float32, device=device)
                             if deferred_norm else None)
-        draft_confidence = (torch.zeros((b, w - 1), dtype=torch.float32, device=device)
-                            if getattr(self, "distribution_confidence", False) else None)
+        draft_confidence = (
+            (torch.ones if getattr(self, "uniform_draft_confidence", False) else torch.zeros)(
+                (b, w - 1), dtype=torch.float32, device=device
+            )
+            if getattr(self, "distribution_confidence", False) else None
+        )
         candidates_filled = False
         if self.draft is not None:
             block = o.block_size

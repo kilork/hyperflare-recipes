@@ -268,8 +268,8 @@ def test_dspine2_recipe_and_preparation_plumbing():
 
     cfg = PreparationConfig(parameters=params, devices=(0, 1, 2, 3), draft_checkpoint="/tmp/dspine2")
     assert cfg.is_dspine2 and not cfg.is_dfly2
-    assert cfg.draft_tokens == 8 and cfg.draft_block_size == 9
-    assert cfg.all_reduce_tokens == max(cfg.request_capacity * 9,
+    assert cfg.draft_tokens == 8 and cfg.draft_block_size == 8
+    assert cfg.all_reduce_tokens == max(cfg.request_capacity * 8,
                                         *(c for c in cfg.prefill_capacities if c < 512))
 
     for kwargs, match in [
@@ -330,8 +330,13 @@ def test_dspine2_reference_math_invariants():
     gate_b = torch.randn(5)
     weights, ids = sqrtsoftplus_topk(logits, gate_w, gate_b, top_k=2,
                                      routed_scaling_factor=1.5)
-    assert ids.shape == (3, 2) and torch.allclose(weights.sum(-1), torch.tensor(1.5), atol=1e-5)
-    assert torch.allclose(weights, torch.tensor(1.5) * weights / weights.sum(-1, keepdim=True))
+    scores = torch.nn.functional.softplus(torch.nn.functional.linear(logits, gate_w)).sqrt()
+    chosen_ids = torch.topk(scores + gate_b, 2, dim=-1, sorted=False).indices
+    chosen = scores.gather(-1, chosen_ids)
+    expected_w = 1.5 * chosen / (chosen.sum(-1, keepdim=True) + 1e-20)
+    assert torch.equal(torch.sort(ids, dim=-1).values, torch.sort(chosen_ids, dim=-1).values)
+    assert torch.allclose(weights.sum(-1), torch.tensor(1.5), atol=1e-5)
+    assert torch.allclose(torch.sort(weights, dim=-1).values, torch.sort(expected_w, dim=-1).values, atol=1e-5)
     g = torch.tensor([[-20.0, 2.0], [20.0, -20.0]])
     u = torch.tensor([[-20.0, 2.0], [20.0, 3.0]])
     act = clamped_swiglu(g, u, 10.0)

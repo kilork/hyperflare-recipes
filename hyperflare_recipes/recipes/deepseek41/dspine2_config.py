@@ -72,6 +72,18 @@ class DSpine2Config:
         return self.index_layers
 
     @property
+    def index_topk(self) -> int:
+        return 512
+
+    @property
+    def experts(self) -> int:
+        return 128
+
+    @property
+    def top_k(self) -> int:
+        return 3
+
+    @property
     def max_block_slots(self) -> int:
         return self.block_size
 

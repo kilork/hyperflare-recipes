@@ -28,9 +28,9 @@ def page_bytes(config):
     return sum(shape[0] for _, shape in page_specs(config))
 
 
-def continuation_layout(config, *, dspark=False, dfly2=False):
-    if dspark and dfly2:
-        raise ValueError("continuation layout cannot enable both DSpark and DFly2 regions")
+def continuation_layout(config, *, dspark=False, dfly2=False, dspine2=False):
+    if sum((bool(dspark), bool(dfly2), bool(dspine2))) > 1:
+        raise ValueError("continuation layout cannot enable more than one draft region family")
     regions = [(f"layer{i}.window", (config.text["sliding_window"] * SWA_RECORD_BYTES,), torch.uint8)
                for i in range(config.layers)]
     for source in config.sources:
@@ -47,6 +47,14 @@ def continuation_layout(config, *, dspark=False, dfly2=False):
     elif dfly2:
         regions.extend((f"draft_index{i}", (config.draft.index_topk,), torch.int32)
                        for i in range(len(config.draft.target_index_layers)))
+    elif dspine2:
+        head_dim = int(config.text["head_dim"])
+        window = int(config.draft.sliding_window)
+        regions.extend(
+            (f"dspine2_swa{i}", (window * head_dim,), torch.bfloat16)
+            for i in range(int(config.draft.stages))
+        )
+        regions.append(("dspine2_sparse", (int(config.draft.sparse_topk),), torch.int32))
     regions.extend((
         ("last_hidden", (config.text["hidden_size"],), torch.bfloat16),
         ("consumed_tokens", (1,), torch.int64),
@@ -61,10 +69,10 @@ class ContinuationPool(PagedStateStorage):
 
     @classmethod
     def allocate(cls, config, slots, pages, device, *, storage=None, maximum_pages=None, maximum_rows=None,
-                 backed_slots=None, dspark=False, dfly2=False):
+                 backed_slots=None, dspark=False, dfly2=False, dspine2=False):
         specs = tuple(page_specs(config))
         backing = PagedStateStorage.allocate(
-            continuation_layout(config, dspark=dspark, dfly2=dfly2), specs, slots, pages, device,
+            continuation_layout(config, dspark=dspark, dfly2=dfly2, dspine2=dspine2), specs, slots, pages, device,
             storage=storage, maximum_pages=maximum_pages, maximum_rows=maximum_rows, backed_slots=backed_slots,
             pinned_pages=(name for name, _ in specs if name.endswith(".index_page")),
         )
@@ -77,3 +85,10 @@ class ContinuationPool(PagedStateStorage):
 
     def draft_index(self, ordinal):
         return self.region(f"draft_index{ordinal}")
+
+    def dspine2_swa(self, stage):
+        return self.region(f"dspine2_swa{stage}")
+
+    @property
+    def dspine2_sparse(self):
+        return self.region("dspine2_sparse")

@@ -41,7 +41,13 @@ class PreparedMaintenance:
         self.excluded_regions = (
             tuple(excluded_regions)
             if excluded_regions is not None
-            else (() if draft_state else tuple(r.name for r in pool.layout.regions if r.name.startswith("draft")))
+            else (
+                ()
+                if draft_state
+                else tuple(
+                    r.name for r in pool.layout.regions if r.name.startswith(("draft", "dspine2"))
+                )
+            )
         )
         if mode == "snapshot":
             slots, epochs, count = inputs.row_slot_ids, inputs.row_generations, inputs.live_rows

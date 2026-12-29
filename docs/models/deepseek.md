@@ -73,10 +73,14 @@ defaulting to thinking enabled with `high` effort (`low`, `high`, `xhigh`,
   `tencent/DeepSeek-V4.1-Flash-1214-DSpine2-b8@2cb6d68d...` sidecar
   (`DeepseekV4DSpine2DraftModel`, 3 stages, block 8, verify width 9, 8,335,528,876
   stored draft bytes) and rejects unsupported width/quantization/DCP/offload
-  combinations; its standalone pure-PyTorch forward lives in
-  `hyperflare_recipes/recipes/deepseek41/dspine2.py` (reference math/config/weights
-  in `dspine2_math.py`, `dspine2_config.py`, `dspine2_weights.py`) pending full
-  serving-graph preparation.
+  combinations. The prepared implementation captures target auxiliary stream means
+  at layers 21, 37, 38, 39, the target post-norm hidden state, and physical
+  union-L36/L32 sparse slots; runs three DSpine2 stages with own SWA-128 continuation
+  keys, shared layer-20 target KV, two spine hops, and a top-1024/seven-step SwiGLU
+  tail; and supports bounded suffix replay for single-request prefill. The
+  pure-PyTorch reference forward remains in
+  `hyperflare_recipes/recipes/deepseek41/dspine2.py` with reference math, config,
+  and weights in `dspine2_math.py`, `dspine2_config.py`, `dspine2_weights.py`.
 - **Recipe-specific options (`DeepSeek41Parameters`):**
   - `--packed-prefill`: prepares up to four text-only `TerminalPrefill` shapes
     (`W_req <= 128`, `P <= 2,048`, executing all 40 layers without bounded

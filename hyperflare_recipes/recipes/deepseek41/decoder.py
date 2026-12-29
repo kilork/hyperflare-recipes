@@ -106,6 +106,7 @@ from .attention import (
     query_dep_tensor,
 )
 from .config import DFly2Config
+from .dspine2_config import DSpine2Config
 from .dcp import (
     DCP_GATHER_INDEXED_PAGE_SIZE,
     DCP_PREFILL_TILE_ROWS,
@@ -10821,6 +10822,7 @@ class PreparedDecoder:
     returns_context_angles = True
     _compact_logits_requested = False
     compact_logits = False
+    dspine2_capture = False
 
     def __init__(
         self,
@@ -10959,10 +10961,35 @@ class PreparedDecoder:
         self.dfly2_indices = (
             not self.encoder_only and weights.draft is not None and isinstance(weights.config.draft, DFly2Config)
         )
+        self.dspine2_capture = (
+            not self.encoder_only
+            and weights.draft is not None
+            and isinstance(weights.config.draft, DSpine2Config)
+        )
         self.dcp_context = dcp_context
         if dcp_context is not None and self.dfly2_indices:
             raise ValueError("DeepSeek V4.1 DCP supports Target + DSpark only; DFly2 is unsupported")
-        if self.dfly2_indices:
+        if self.dspine2_capture:
+            self.aux_layers = weights.config.draft.target_layers
+            # Union ordering is L36 first, then novel L32 slots (canonical config stores (32, 36)).
+            self.index_capture_layers = tuple(reversed(weights.config.draft.target_index_layers))
+            if self.packing is not None and decoder_start is not None and any(
+                layer < decoder_start for layer in (*self.aux_layers, *self.index_capture_layers)
+            ):
+                raise ValueError("DSpine2 bounded suffix replay requires target capture layers at or after the decoder boundary")
+            self.auxiliary_shape = (
+                self.output_metadata.token_ids.numel(), len(self.aux_layers) * 5120
+            )
+            self.auxiliary_dtype = torch.bfloat16
+            self.auxiliary_hidden_shape = (
+                self.output_metadata.token_ids.numel(), weights.config.text["hidden_size"]
+            )
+            self.auxiliary_indices_shape = (
+                self.output_metadata.token_ids.numel(),
+                len(self.index_capture_layers),
+                weights.config.draft.index_topk,
+            )
+        elif self.dfly2_indices:
             self.aux_layers = ()
             self.index_capture_layers = weights.config.draft.target_index_layers
             if self.packing is not None and any(layer < decoder_start for layer in self.index_capture_layers):
@@ -10984,6 +11011,24 @@ class PreparedDecoder:
             self.auxiliary_dtype = torch.bfloat16
         if self.encoder_only:
             self.auxiliary = None
+        elif self.dspine2_capture:
+            if examples is not None:
+                features = declaration_tensor(
+                    examples, "decoder.auxiliary", self.auxiliary_shape, self.auxiliary_dtype, metadata.positions.device
+                )
+                full_hidden = declaration_tensor(
+                    examples, "decoder.dspine2_hidden", self.auxiliary_hidden_shape, self.auxiliary_dtype,
+                    metadata.positions.device,
+                )
+                indices = declaration_tensor(
+                    examples, "decoder.dspine2_indices", self.auxiliary_indices_shape, torch.int32,
+                    metadata.positions.device,
+                )
+            else:
+                features = torch.zeros(self.auxiliary_shape, dtype=self.auxiliary_dtype, device=metadata.positions.device)
+                full_hidden = torch.zeros(self.auxiliary_hidden_shape, dtype=self.auxiliary_dtype, device=metadata.positions.device)
+                indices = torch.full(self.auxiliary_indices_shape, -1, dtype=torch.int32, device=metadata.positions.device)
+            self.auxiliary = (features, full_hidden, indices)
         elif examples is not None:
             self.auxiliary = declaration_tensor(
                 examples, "decoder.auxiliary", self.auxiliary_shape, self.auxiliary_dtype, metadata.positions.device
@@ -10992,6 +11037,7 @@ class PreparedDecoder:
             self.auxiliary = torch.zeros(self.auxiliary_shape, dtype=self.auxiliary_dtype, device=metadata.positions.device)
         self.concatenated_feedback = (
             not self.dfly2_indices
+            and not self.dspine2_capture
             and self.glue_pass2
             and self.packing is None
             and bool(self.aux_layers)
@@ -12208,7 +12254,8 @@ class PreparedDecoder:
         # matches `_collapse_and_normalize` bit-for-bit with zero extra kernel launches.
         _final_epilogue = (
             EPILOGUE_FUSED_NEXT_PRE_ATTN
-            if (scoring is None and not self.encoder_only and self.packing is None)
+            if (scoring is None and not self.encoder_only and self.packing is None
+                and not self.dspine2_capture)
             else None
         )
         self.has_persistent_decode = link_persistent_decode_layers(
@@ -12738,8 +12785,14 @@ class PreparedDecoder:
         else:
             selection = (None, None, None)
         staging = self.allocate_staging(dev)
+        aux_features = aux_hidden = aux_indices = None
         if self.encoder_only:
             auxiliary = None
+        elif self.dspine2_capture:
+            aux_features = torch.empty(self.auxiliary_shape, dtype=self.auxiliary_dtype, device=dev)
+            aux_hidden = torch.empty(self.auxiliary_hidden_shape, dtype=self.auxiliary_dtype, device=dev)
+            aux_indices = torch.full(self.auxiliary_indices_shape, -1, dtype=torch.int32, device=dev)
+            auxiliary = (aux_features, aux_hidden, aux_indices)
         elif self.dfly2_indices:
             auxiliary = torch.empty(self.auxiliary_shape, dtype=self.auxiliary_dtype, device=dev)
         elif self.concatenated_feedback:
@@ -12825,7 +12878,9 @@ class PreparedDecoder:
                 if self.concatenated_feedback:
                     feedbacks[column] = feedback
                 else:
-                    auxiliary[:, column * 5120 : (column + 1) * 5120].copy_(feedback)
+                    (aux_features if self.dspine2_capture else auxiliary)[
+                        :, column * 5120 : (column + 1) * 5120
+                    ].copy_(feedback)
             engram_projected = engram_side_projected_by_consumer.pop(index, None)
             engram_gathered = None
             engram_proj_weight_chunks = None
@@ -12977,7 +13032,23 @@ class PreparedDecoder:
             )
             if self.index_capture_layers and index in self.index_capture_layers:
                 column = self.index_capture_layers.index(index)
-                auxiliary[:, column, :].copy_(selection[0])
+                if self.dspine2_capture:
+                    captured = selection[0]
+                    if self.mode != "prefill":
+                        # Decode/verify selection holds logical token positions; DSpine2 draft
+                        # consumes physical layer-20 page slots, matching prefill's mapped output.
+                        raw = captured.to(torch.int32)
+                        valid = raw >= 0
+                        safe_raw = raw.clamp_min(0)
+                        page = safe_raw // 128
+                        tp = metadata.token_page_table[: raw.shape[0]]
+                        page = page.clamp(max=tp.shape[1] - 1)
+                        pid = torch.gather(tp, 1, page.to(torch.int64))
+                        phys = pid * 128 + (safe_raw & 127)
+                        captured = torch.where(valid & (pid >= 0), phys, torch.full_like(phys, -1)).to(torch.int32)
+                    aux_indices[:, column, :].copy_(captured)
+                else:
+                    auxiliary[:, column, :].copy_(selection[0])
             if deferred_aux_capture:
                 aux_residual = residual_handoff[0]
                 feedback = aux_residual if self.fused_feedback else _mean_four_streams_bf16(aux_residual)
@@ -12987,7 +13058,9 @@ class PreparedDecoder:
                 if self.concatenated_feedback:
                     feedbacks[column] = feedback
                 else:
-                    auxiliary[:, column * 5120 : (column + 1) * 5120].copy_(feedback)
+                    (aux_features if self.dspine2_capture else auxiliary)[
+                        :, column * 5120 : (column + 1) * 5120
+                    ].copy_(feedback)
             if stream_mean_handoff:
                 feedback = stream_mean_handoff[0]
                 if suffix is not None:
@@ -12996,7 +13069,9 @@ class PreparedDecoder:
                 if self.concatenated_feedback:
                     feedbacks[column] = feedback
                 else:
-                    auxiliary[:, column * 5120 : (column + 1) * 5120].copy_(feedback)
+                    (aux_features if self.dspine2_capture else auxiliary)[
+                        :, column * 5120 : (column + 1) * 5120
+                    ].copy_(feedback)
                 captured_aux_layers.add(index + 1)
             defer_publish_layer = getattr(self, "_defer_l15_publish_layer", None)
             if defer_publish_layer is None and defer_l15_publish:
@@ -13062,6 +13137,10 @@ class PreparedDecoder:
             hidden = _collapse_and_normalize(
                 residual, pre_mix, self.weights.norm, eps, samples=None if self.compact_head else samples
             )
+        if self.dspine2_capture:
+            full_normed = _collapse_and_normalize(residual, pre_mix, self.weights.norm, eps, samples=None)
+            rows = min(aux_hidden.shape[0], full_normed.shape[0])
+            aux_hidden[:rows].copy_(full_normed[:rows])
         logits = self.head(hidden, row_indices=samples if (self.compact_head and not self.compact_logits) else None)
         if self.mode != "verify":
             if self.compact_head and not self.compact_logits:

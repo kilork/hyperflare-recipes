@@ -86,6 +86,32 @@ def _rank_costs_table(
 
 
 @dataclass(frozen=True)
+class DeepSeek41SpeculationParameters(SpeculationParameters):
+    """Speculation defaults; DSpine2 resolves its fixed eight-draft block."""
+
+    def resolve(self, args, configuration, alias: str, context: ParameterContext):
+        if getattr(args, "speculative_method", None) == "dspine2":
+            return SpeculationParameters.resolve(
+                replace(self, draft_tokens=8, max_draft_tokens=8),
+                args, configuration, alias, context,
+            )
+        return super().resolve(args, configuration, alias, context)
+
+    def validate(self, context: ParameterContext) -> None:
+        if self.method == "dspine2":
+            defaults = context.defaults
+            if defaults is not None and defaults.speculation is not None:
+                default_spec = defaults.speculation
+                if default_spec.max_draft_tokens not in (None, 8):
+                    defaults = replace(
+                        defaults,
+                        speculation=replace(default_spec, draft_tokens=8, max_draft_tokens=8),
+                    )
+                    context = replace(context, defaults=defaults)
+        return super().validate(context)
+
+
+@dataclass(frozen=True)
 class DeepSeek41Checkpoint(Checkpoint):
     """DeepSeek V4.1 checkpoint carrying authoritative TrellisMX, EXL3, or pre-encoded MXFP4 CSF metadata."""
 
@@ -1217,7 +1243,7 @@ RECIPE = Recipe(
         max_concurrency=32,
         max_concurrency_limit=64,
         prefill_chunk=4096,
-        speculation=SpeculationParameters(
+        speculation=DeepSeek41SpeculationParameters(
             draft_tokens=7,
             max_draft_tokens=7,
             token_capacity=128,

@@ -137,6 +137,9 @@ from .decoder import PreparedDecoder, Scratch, DraftScratch, _is_dma_runtime
 from .decoder_prefill import encoder_capacities
 from .dfly2 import PreparedDFly2Context, PreparedDFly2Draft
 from .dfly2_weights import DFly2Weights
+from .dspine2_context import PreparedDSpine2Context
+from .dspine2_draft import DSpine2DraftScratch, PreparedDSpine2Draft
+from .dspine2_draft_weights import load_dspine2_draft_weights
 from hyperflare_recipes.components.dspark import PreparedContext, PreparedMarkov
 from .dspark import PreparedDraft
 from .engram import LookaheadInputs, Tables
@@ -386,10 +389,13 @@ def _prepare_draft(*args, draft_vocabulary_runtime, vocabulary_runtime=None,
 def _forward_factories(mla_compute_mode, *, vision,
                        draft_vocabulary_runtime=None, kv_runtime=None, engram_gather_runtime=None,
                        examples=None, row_shard_prefill=False, row_shard_attention=False, dfly2=False,
+                       dspine2=False,
                        policy: DeepSeek41TP3Policy | None = None,
                        dcp_context=None):
     """Bind attention arithmetic, the proposal head's BF16 gather channel, and typed TP3/TP4 policy."""
     draft_factory = (
+        partial(PreparedDSpine2Draft, mla_compute_mode=mla_compute_mode, examples=examples)
+        if dspine2 else
         partial(PreparedDFly2Draft, mla_compute_mode=mla_compute_mode, examples=examples)
         if dfly2 else
         partial(_prepare_draft, draft_vocabulary_runtime=draft_vocabulary_runtime,
@@ -875,7 +881,7 @@ class PreparationConfig(BasePreparationConfig):
 
     @property
     def draft_block_size(self):
-        return (self.draft_tokens + 1) if (self.is_dfly2 or self.is_dspine2) else self.draft_tokens
+        return (self.draft_tokens + 1) if self.is_dfly2 else self.draft_tokens
 
     @property
     def all_reduce_tokens(self):
@@ -2751,22 +2757,20 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
 def _prepare_rank_impl(
     snapshot, config, *, rank, group, progress=None, core_storage=None, _dcp_cleanup: list[object]
 ):
+    dspine2_cfg = None
+    dspine2_snapshot = None
     if config.is_dspine2:
         from .config import ModelConfig
 
+        if not config.draft_checkpoint:
+            raise ValueError("DeepSeek V4.1 DSpine2 requires a resolved draft checkpoint")
+        dspine2_snapshot = Path(config.draft_checkpoint).resolve()
+        target = ModelConfig.load(snapshot)
         if config.dspine2_config is None:
-            if not config.draft_checkpoint:
-                raise ValueError("DeepSeek V4.1 DSpine2 requires a resolved draft checkpoint")
-            target = ModelConfig.load(snapshot)
-            dspine2 = DSpine2Config.load(config.draft_checkpoint, target)
-            dspine2.validate_target(target.text)
+            dspine2_cfg = DSpine2Config.load(dspine2_snapshot, target)
         else:
-            dspine2 = config.dspine2_config
-        raise NotImplementedError(
-            "DeepSeek V4.1 DSpine2-b8 validation and standalone draft forward are implemented; "
-            "serving graph preparation is pending the DSpine2 preparation phase "
-            f"(verify_width={dspine2.verify_num_draft_tokens}, draft_bytes={dspine2.draft_weight_bytes})"
-        )
+            dspine2_cfg = config.dspine2_config
+        dspine2_cfg.validate_target(target.text)
     if config.sm103 is not None:
         return _prepare_reference_rank(snapshot, config, rank=rank, group=group,
                                        progress=progress, core_storage=core_storage)
@@ -2872,6 +2876,7 @@ def _prepare_rank_impl(
         progress(f"Canonical resident MXFP4 expert atom sharing: LCM={lcm_shards}")
     dfly_identity = None
     dfly_shard_paths = ()
+    dspine2_shard_paths = ()
     with core_storage.transient():
         peers = (
             None
@@ -2879,11 +2884,11 @@ def _prepare_rank_impl(
             else (group, core_storage.peer_storage)
         )
         weights = ModelWeights.load(manifest, device, shard=shard, progress=progress,
-                                    dspark=config.dspark and not config.is_dfly2,
-                                    confidence=config.draft_tokens > 0 and not config.is_dfly2,
+                                    dspark=config.dspark and not (config.is_dfly2 or config.is_dspine2),
+                                    confidence=config.draft_tokens > 0 and not (config.is_dfly2 or config.is_dspine2),
                                     expert_scale_compression=config.expert_scale_compression,
-                                    draft_head_quantization=None if config.is_dfly2 else config.draft_head_quantization,
-                                    markov_head_quantization=None if config.is_dfly2 else config.markov_head_quantization,
+                                    draft_head_quantization=None if (config.is_dfly2 or config.is_dspine2) else config.draft_head_quantization,
+                                    markov_head_quantization=None if (config.is_dfly2 or config.is_dspine2) else config.markov_head_quantization,
                                     vocabulary_parallel_sampling=config.vocabulary_parallel_sampling,
                                     engram_full_projection=load_engram_full,
                                     row_shard_attention=config.row_shard_attention,
@@ -2943,8 +2948,30 @@ def _prepare_rank_impl(
                 lcm_shards=lcm_shards,
                 vocabulary_parallel_sampling=config.vocabulary_parallel_sampling,
             )
+        if config.is_dspine2:
+            dspine2_manifest = inspect_indexed_checkpoint(dspine2_snapshot)
+            dspine2_shard_paths = dspine2_manifest.shard_paths
+            dspine2_model_cfg = replace(weights.config, draft_override=dspine2_cfg)
+            dspine2_weights = load_dspine2_draft_weights(
+                dspine2_snapshot, dspine2_model_cfg, weights,
+                device=device, shard=shard, progress=progress,
+                expert_scale_compression=config.expert_scale_compression,
+                target_manifest=manifest,
+            )
+            del dspine2_manifest
+            weights = replace(
+                weights,
+                config=dspine2_model_cfg,
+                draft=dspine2_weights,
+                allocated_bytes=weights.allocated_bytes + dspine2_weights.allocated_bytes,
+            )
+            annotate_deepseek41_weights(
+                weights,
+                lcm_shards=lcm_shards,
+                vocabulary_parallel_sampling=config.vocabulary_parallel_sampling,
+            )
         release_unused()
-    release_integrated_page_cache((*manifest.shard_paths, *dfly_shard_paths), device=device)
+    release_integrated_page_cache((*manifest.shard_paths, *dfly_shard_paths, *dspine2_shard_paths), device=device)
     tiered.bind_weights(weights, device=device, core_storage=core_storage)
     if progress is not None:
         progress("Target head: BF16 checkpoint weights with FP32 accumulation and logits")
@@ -2984,7 +3011,8 @@ def _prepare_rank_impl(
     )
     with phase(progress, "Allocate model state and collectives"):
         page_tokens = config.page_tokens
-        layout = continuation_layout(weights.config, dspark=config.dspark and not config.is_dfly2, dfly2=config.is_dfly2)
+        layout = continuation_layout(weights.config, dspark=config.dspark and not (config.is_dfly2 or config.is_dspine2),
+                                     dfly2=config.is_dfly2, dspine2=config.is_dspine2)
         snapshots = layout.snapshot_capacity(config.snapshot_budget_bytes)
         if snapshots < 1:
             raise ValueError("snapshot budget must hold a complete DeepSeek continuation")
@@ -3001,7 +3029,8 @@ def _prepare_rank_impl(
             storage=core_storage, maximum_pages=total_memory // bytes_per_page,
             maximum_rows=max(state_rows + 1, max_row_bytes // layout.row_bytes),
             backed_slots=min(state_rows + 1, 1 + execution_rows + slots),
-            dspark=config.dspark and not config.is_dfly2, dfly2=config.is_dfly2)
+            dspark=config.dspark and not (config.is_dfly2 or config.is_dspine2),
+            dfly2=config.is_dfly2, dspine2=config.is_dspine2)
         if tight_tp3_resident and policy.memory.unmap_dynamic_during_compile:
             _release_dynamic_regions(core_storage, unbacked_dynamic)
         has_steering = getattr(weights, "steering", None) is not None
@@ -3289,8 +3318,8 @@ def _prepare_rank_impl(
             trellismx_manifest_sha256=None if tmx_source is None else tmx_source.manifest_sha256,
             dfly_identity=dfly_identity,
             dspine2_identity=(
-                None if not config.is_dspine2 or config.dspine2_config is None
-                else config.dspine2_config.manifest_metadata()
+                None if not config.is_dspine2 or dspine2_cfg is None
+                else dspine2_cfg.manifest_metadata()
             ),
             steering_sidecar_sha256=None if getattr(weights, "steering", None) is None else weights.steering.sha256.hex(),
         )
@@ -3437,6 +3466,7 @@ def _prepare_rank_impl(
             row_shard_prefill=config.row_shard_prefill,
             row_shard_attention=config.row_shard_attention,
             dfly2=config.is_dfly2,
+            dspine2=config.is_dspine2,
             policy=policy,
             dcp_context=dcp_context)
         buffers = dict(inputs.buffers(), **tables.buffers(), **commands.buffers(), **{
@@ -3454,6 +3484,7 @@ def _prepare_rank_impl(
         if vision_state is not None:
             buffers.update(vision_inputs.buffers(), **vision_prefill.buffers())
         base_context_factory = (
+            PreparedDSpine2Context if config.is_dspine2 else
             partial(_CONTEXT, side_stream=True)
             if (policy is not None and policy.decode.context_side_stream)
             else _CONTEXT
@@ -3463,8 +3494,10 @@ def _prepare_rank_impl(
             if context_collective is not None else partial(base_context_factory, examples=examples)
         )
         scored_context_factory = (
-            partial(PreparedContext, runtime=context_collective, coordinator=coordinator, examples=examples)
-            if context_collective is not None else partial(PreparedContext, examples=examples)
+            partial(PreparedDSpine2Context if config.is_dspine2 else PreparedContext,
+                    runtime=context_collective, coordinator=coordinator, examples=examples)
+            if context_collective is not None
+            else partial(PreparedDSpine2Context if config.is_dspine2 else PreparedContext, examples=examples)
         )
         forwards, signatures, metadata, scratch = {}, {}, {}, {}
         speculation = None
@@ -3488,12 +3521,15 @@ def _prepare_rank_impl(
                 ),
                 policy=_SPECULATION_POLICY if policy is None else policy,
                 forwards=DSparkForwards(
-                    decoder_factory, DraftScratch,
-                    _CONTEXT_DFLY2 if config.is_dfly2 else context_factory,
+                    decoder_factory,
+                    DSpine2DraftScratch if config.is_dspine2 else DraftScratch,
+                    context_factory if config.is_dspine2 else (
+                        _CONTEXT_DFLY2 if config.is_dfly2 else context_factory
+                    ),
                     draft_factory,
-                    None if config.is_dfly2 else PreparedMarkov,
+                    None if (config.is_dfly2 or config.is_dspine2) else PreparedMarkov,
                 ),
-                block_size=config.draft_block_size if config.is_dfly2 else None,
+                block_size=config.draft_block_size if (config.is_dfly2 or config.is_dspine2) else None,
                 logit_offset=1 if config.is_dfly2 else 0,
                 page_tokens=page_tokens)
 

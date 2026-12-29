@@ -24,6 +24,7 @@ from .dspine2_math import (
     mhc_post,
     position_cos_sin,
     precompute_cos_sin,
+    quantize_cache_fp8,
     rms_norm,
     shared_kv_attention,
     slot0_fusion,
@@ -87,7 +88,8 @@ class DSpine2DraftModel:
 
     def _head_norm(self, x: torch.Tensor, eps: float) -> torch.Tensor:
         xf = x.float()
-        return (xf * torch.rsqrt(xf.square().mean(-1, keepdim=True) + eps)).to(x.dtype)
+        scale = torch.rsqrt(xf.square().mean(-1, keepdim=True) + eps)
+        return x * scale.to(x.dtype)
 
     def _cos_sin_for(self, positions: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         max_pos = max(int(positions.max().item()) + 1 if positions.numel() else 1, 1)
@@ -164,7 +166,7 @@ class DSpine2DraftModel:
             )
             k = F.linear(x, self._w(p + "swa_wkv.weight"))
             k = rms_norm(k, self._w(p + "swa_kv_norm.weight"), g.rms_norm_eps)
-            k = (k.float() * self._w(p + "swa_gate").float()).to(k.dtype)
+            k = k * self._w(p + "swa_gate").to(k.dtype)
             k = apply_rope(k, cos, sin)
             out.append(k.view(t, g.head_dim))
         return torch.stack(out, dim=0)
@@ -194,7 +196,8 @@ class DSpine2DraftModel:
         q = apply_rope(q, cos, sin)
         kv = self._linear(x_flat, p + "wkv.weight")
         kv = rms_norm(kv, self._w(p + "kv_norm.weight"), g.rms_norm_eps)
-        kv = apply_rope(kv, cos, sin).view(bs, block, g.head_dim)
+        kv = apply_rope(kv, cos, sin)
+        kv = quantize_cache_fp8(kv, block_size=32).view(bs, block, g.head_dim)
         q = q.view(bs, block, g.num_attention_heads, g.head_dim)
         win = window_kv[stage] if window_kv.ndim == 4 and window_kv.shape[0] == g.stages else window_kv
         win_vis = window_visible[stage] if window_visible.ndim == 3 else window_visible
@@ -221,6 +224,7 @@ class DSpine2DraftModel:
             self._w(p + "gate.bias"),
             top_k=g.num_experts_per_tok,
             routed_scaling_factor=g.routed_scaling_factor,
+            renormalize=True,
         )
         out = torch.zeros_like(x)
         for expert in torch.unique(top_ids).tolist():
