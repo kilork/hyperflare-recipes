@@ -232,21 +232,17 @@ class PreparedDSpine2Tail:
         )
         gu_e = self.gu_e(en)
         if block == 1:
-            # Block-1 has no slot J hidden; roll the tail state forward so each
-            # proposal conditions on the predecessor through the updated hidden.
-            h_cur = features.get("h_cur")
-            if h_cur is None:
-                h_cur = h_base
-            hn = torch.empty((b, h), dtype=torch.bfloat16, device=device)
-            torch.library.wrap_triton(_rmsnorm_weight_kernel)[(b,)](
-                h_cur, self.tail_h_norm_w, hn,
-                ROW_STRIDE=h, H=h, EPS=self.bridge_eps, num_warps=8,
-            )
-            gu_h = self.gu_h(hn)
-            align_base = h_cur
+            gu_h = features.get("gu_h0")
+            if gu_h is None:
+                hn = torch.empty((b, h), dtype=torch.bfloat16, device=device)
+                torch.library.wrap_triton(_rmsnorm_weight_kernel)[(b,)](
+                    h_base, self.tail_h_norm_w, hn,
+                    ROW_STRIDE=h, H=h, EPS=self.bridge_eps, num_warps=8,
+                )
+                gu_h = self.gu_h(hn)
+                features["gu_h0"] = gu_h
         else:
             gu_h = features["gu_h_all"]
-            align_base = h_base
         act = torch.empty((b, h), dtype=torch.bfloat16, device=device)
         swiglu_j = min(j, block - 1) if block > 1 else j
         torch.library.wrap_triton(_tail_swiglu_add_kernel)[(b,)](
@@ -255,11 +251,9 @@ class PreparedDSpine2Tail:
         down_out = self.down(act)
         h_corr = torch.empty((b, h), dtype=torch.bfloat16, device=device)
         torch.library.wrap_triton(_tail_align_kernel)[(b,)](
-            align_base, down_out, self.tail_ts1, h_corr,
+            h_base, down_out, self.tail_ts1, h_corr,
             SLOTS=self.block, H=h, BLOCK=1024, J=j, num_warps=8,
         )
-        if block == 1:
-            features["h_cur"] = h_corr
         return h_corr
 
     def _step_candidate_scores(self, features, j, predecessor):
