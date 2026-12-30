@@ -390,7 +390,8 @@ def _tail_align_kernel(
     SLOTS: tl.constexpr, H: tl.constexpr, BLOCK: tl.constexpr, J: tl.constexpr,
 ):
     row = tl.program_id(0).to(tl.int64)
-    base = H_BASE + (row * SLOTS + J) * H
+    slot = J if J < SLOTS else SLOTS - 1
+    base = H_BASE + (row * SLOTS + slot) * H
     down = DOWN + row * H
     out = OUT + row * H
     offs = tl.arange(0, BLOCK)
@@ -469,9 +470,10 @@ def _tail_cand_dot_fp8_kernel(
 @triton.jit
 def _tail_swiglu_add_kernel(
     GU_H, GU_E, OUT, H: tl.constexpr, B: tl.constexpr, J: tl.constexpr,
+    SHARED: tl.constexpr = False,
 ):
     row = tl.program_id(0).to(tl.int64)
-    hrow = (row * (B - 1) + (J - 1)) * (2 * H)
+    hrow = (row if SHARED else row * (B - 1) + (J - 1)) * (2 * H)
     erow = row * (2 * H)
     offs = tl.arange(0, 1024)
     for c0 in tl.static_range(0, H, 1024):

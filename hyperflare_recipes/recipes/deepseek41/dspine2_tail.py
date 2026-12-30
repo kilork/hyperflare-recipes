@@ -54,7 +54,7 @@ class PreparedDSpine2Tail:
         self.head_scale = shared.get("head_scale")
         self.eps = float(weights.config.text["rms_norm_eps"])
         self.bridge_eps = 1e-6
-        rows = self.b * (self.block - 1)
+        rows = self.b * max(self.block - 1, 1)
 
         record_numeric_tensor(self.head_full)
         record_numeric_tensor(self.embed_weight)
@@ -131,25 +131,21 @@ class PreparedDSpine2Tail:
                 session=session, name=name + ".pass1_full", workspace=workspace,
             ).functional(session=session)
 
-        self.gu_h = None
-        self.gu_e = None
-        self.down = None
-        if self.block > 1:
-            hn_tpl = zeros((rows, self.hidden))
-            self.gu_h = prepare_projection(
-                hn_tpl, shared["tail_gu_h"], zeros((rows, 2 * self.hidden)),
-                session=session, name=name + ".gu_h", workspace=workspace,
-            ).functional(session=session)
-            en_tpl = zeros((self.b, self.hidden))
-            self.gu_e = prepare_projection(
-                en_tpl, shared["tail_gu_e"], zeros((self.b, 2 * self.hidden)),
-                session=session, name=name + ".gu_e", workspace=workspace,
-            ).functional(session=session)
-            self.down = prepare_projection(
-                zeros((self.b, self.hidden)), shared["tail_down"],
-                zeros((self.b, self.hidden)),
-                session=session, name=name + ".tail_down", workspace=workspace,
-            ).functional(session=session)
+        hn_tpl = zeros((rows, self.hidden))
+        self.gu_h = prepare_projection(
+            hn_tpl, shared["tail_gu_h"], zeros((rows, 2 * self.hidden)),
+            session=session, name=name + ".gu_h", workspace=workspace,
+        ).functional(session=session)
+        en_tpl = zeros((self.b, self.hidden))
+        self.gu_e = prepare_projection(
+            en_tpl, shared["tail_gu_e"], zeros((self.b, 2 * self.hidden)),
+            session=session, name=name + ".gu_e", workspace=workspace,
+        ).functional(session=session)
+        self.down = prepare_projection(
+            zeros((self.b, self.hidden)), shared["tail_down"],
+            zeros((self.b, self.hidden)),
+            session=session, name=name + ".tail_down", workspace=workspace,
+        ).functional(session=session)
         for tensor in (
             bridge["tail_h_norm"], bridge["tail_embed_norm"], bridge["tail_scales"],
         ):
@@ -224,13 +220,9 @@ class PreparedDSpine2Tail:
         }
         return logits, features
 
-    def _step_candidate_scores(self, features, j, predecessor):
-        b, block, h, vocab, k = (
-            self.b, self.block, self.hidden, self.vocab, self.k_cand
-        )
+    def _step_hidden(self, features, j, predecessor):
+        b, block, h, vocab = self.b, self.block, self.hidden, self.vocab
         h_base = features["h_base"]
-        topk_ids = features["topk_ids"]
-        gu_h_all = features["gu_h_all"]
         device = h_base.device
         pre = predecessor.to(torch.long).clamp(0, vocab - 1).contiguous()
         en = torch.empty((b, h), dtype=torch.bfloat16, device=device)
@@ -239,18 +231,46 @@ class PreparedDSpine2Tail:
             H=h, EPS=self.bridge_eps, num_warps=8,
         )
         gu_e = self.gu_e(en)
+        if block == 1:
+            # Block-1 has no slot J hidden; roll the tail state forward so each
+            # proposal conditions on the predecessor through the updated hidden.
+            h_cur = features.get("h_cur")
+            if h_cur is None:
+                h_cur = h_base
+            hn = torch.empty((b, h), dtype=torch.bfloat16, device=device)
+            torch.library.wrap_triton(_rmsnorm_weight_kernel)[(b,)](
+                h_cur, self.tail_h_norm_w, hn,
+                ROW_STRIDE=h, H=h, EPS=self.bridge_eps, num_warps=8,
+            )
+            gu_h = self.gu_h(hn)
+            align_base = h_cur
+        else:
+            gu_h = features["gu_h_all"]
+            align_base = h_base
         act = torch.empty((b, h), dtype=torch.bfloat16, device=device)
+        swiglu_j = min(j, block - 1) if block > 1 else j
         torch.library.wrap_triton(_tail_swiglu_add_kernel)[(b,)](
-            gu_h_all, gu_e, act, H=h, B=block, J=j, num_warps=8,
+            gu_h, gu_e, act, H=h, B=block, J=swiglu_j, SHARED=(block == 1), num_warps=8,
         )
         down_out = self.down(act)
         h_corr = torch.empty((b, h), dtype=torch.bfloat16, device=device)
         torch.library.wrap_triton(_tail_align_kernel)[(b,)](
-            h_base, down_out, self.tail_ts1, h_corr,
+            align_base, down_out, self.tail_ts1, h_corr,
             SLOTS=self.block, H=h, BLOCK=1024, J=j, num_warps=8,
         )
-        cand_ids = topk_ids[:, j, :].contiguous()
-        scores = torch.empty((b, k), dtype=torch.float32, device=device)
+        if block == 1:
+            features["h_cur"] = h_corr
+        return h_corr
+
+    def _step_candidate_scores(self, features, j, predecessor):
+        b, block, h, vocab, k = (
+            self.b, self.block, self.hidden, self.vocab, self.k_cand
+        )
+        h_corr = self._step_hidden(features, j, predecessor)
+        topk_ids = features["topk_ids"]
+        slot = min(j, block - 1)
+        cand_ids = topk_ids[:, slot, :].contiguous()
+        scores = torch.empty((b, k), dtype=torch.float32, device=h_corr.device)
         if self.head_fp8 is not None:
             torch.library.wrap_triton(_tail_cand_dot_fp8_kernel)[(b, k)](
                 h_corr, cand_ids, self.head_fp8, self.head_scale, scores,
@@ -276,6 +296,9 @@ class PreparedDSpine2Tail:
 
     def step_local_logits(self, features, j, predecessor):
         """Score one tail slot into this rank's vocabulary shard."""
+        if self.block == 1 and self.use_local_pass1:
+            h_corr = self._step_hidden(features, j, predecessor)
+            return self.pass1_local(h_corr)
         b, vocab, k = self.b, self.vocab, self.k_cand
         device = features["h_base"].device
         cand_ids, scores = self._step_candidate_scores(features, j, predecessor)

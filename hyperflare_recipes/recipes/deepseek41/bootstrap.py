@@ -596,6 +596,9 @@ class PreparationConfig(BasePreparationConfig):
         if self.is_dspine2:
             if not 1 <= self.draft_tokens <= 8:
                 raise ValueError("DeepSeek V4.1 DSpine2 supports one to eight draft tokens")
+            block = getattr(self.parameters.speculation, "dspine2_draft_block", None)
+            if block is not None and (type(block) is not int or not 1 <= block <= self.draft_tokens):
+                raise ValueError("DeepSeek V4.1 DSpine2 draft block must be between one and draft tokens")
             if not self.draft_checkpoint:
                 raise ValueError("DeepSeek V4.1 DSpine2 requires a resolved draft checkpoint")
             if any(value is not None for value in (
@@ -879,6 +882,10 @@ class PreparationConfig(BasePreparationConfig):
 
     @property
     def draft_block_size(self):
+        if self.is_dspine2:
+            block = getattr(self.parameters.speculation, "dspine2_draft_block", None)
+            if block is not None:
+                return int(block)
         return (self.draft_tokens + 1) if self.is_dfly2 else self.draft_tokens
 
     @property

@@ -89,18 +89,37 @@ def _rank_costs_table(
 class DeepSeek41SpeculationParameters(SpeculationParameters):
     """Speculation defaults; DSpine2 resolves its fixed eight-draft block."""
 
+    dspine2_draft_block: int | None = param(
+        None,
+        flag="--dspine2-draft-block",
+        metavar="N",
+        value_type=int,
+        requires_speculation=True,
+        help="DSpine2 trunk block slots; defaults to the draft depth, 1 shares the "
+             "slot-0 trunk across tail proposals",
+    )
+
     def resolve(self, args, configuration, alias: str, context: ParameterContext):
         if getattr(args, "speculative_method", None) == "dspine2":
             requested = getattr(args, "mtp_draft_tokens", None)
             draft_tokens = 8 if requested is None else int(requested)
+            block = getattr(args, "dspine2_draft_block", None)
+            if block is not None:
+                block = int(block)
+                if not 1 <= block <= draft_tokens:
+                    raise UsageError("--dspine2-draft-block must be between 1 and the draft depth")
             return SpeculationParameters.resolve(
-                replace(self, draft_tokens=draft_tokens, max_draft_tokens=8),
+                replace(self, draft_tokens=draft_tokens, max_draft_tokens=8,
+                        dspine2_draft_block=block),
                 args, configuration, alias, context,
             )
         return super().resolve(args, configuration, alias, context)
 
     def validate(self, context: ParameterContext) -> None:
         if self.method == "dspine2":
+            block = self.dspine2_draft_block
+            if block is not None and (type(block) is not int or not 1 <= block <= self.draft_tokens):
+                raise UsageError("DSpine2 draft block must be between 1 and the draft depth")
             defaults = context.defaults
             if defaults is not None and defaults.speculation is not None:
                 default_spec = defaults.speculation
@@ -967,6 +986,9 @@ class DeepSeek41Parameters(RecipeParameters):
                 ("deepseek41.dspine2.draft_tokens", ParameterScope.DRAFT_WEIGHT, self.speculation.draft_tokens),
                 ("deepseek41.dspine2.verify_width", ParameterScope.DRAFT_WEIGHT, self.speculation.draft_tokens + 1),
             ])
+            block = getattr(self.speculation, "dspine2_draft_block", None)
+            if block is not None:
+                entries.append(("deepseek41.dspine2.draft_block", ParameterScope.DRAFT_WEIGHT, int(block)))
         policy = self.resolve_policy(context)
         if policy.has_non_legacy_target_weight_layout(steering_sidecar_sha256=steering_sha):
             entries.append((

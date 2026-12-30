@@ -959,6 +959,10 @@ class PreparedParallelDraftRound:
                 local = torch.empty(self.draft.local_logit_shape, dtype=self.draft.local_logit_dtype,
                                     device=o.requests.histogram.device).view(b, o.block_size, -1)
                 base = local[:, o.logit_offset:o.logit_offset + w - 1]
+                if base.shape[1] < w - 1:
+                    # A block-1 draft supplies only slot 0's logits; the selector supplies
+                    # later slots at run_step time, but the proposal contract is width w - 1.
+                    base = base[:, :1].expand(b, w - 1, -1).contiguous()
             transition = {}
             if (self.recurrent is None
                     and getattr(o.weights.draft, "markov_embedding", None) is not None

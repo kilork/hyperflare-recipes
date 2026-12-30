@@ -40,7 +40,9 @@ from hyperflare_recipes.recipes.deepseek41.dspine2_weights import (
     dequantize_mxfp4,
     expected_shapes,
 )
-from hyperflare_recipes.recipes.deepseek41.recipe import RECIPE
+from hyperflare_recipes.recipes.deepseek41.recipe import (
+    RECIPE, DeepSeek41SpeculationParameters,
+)
 
 
 def _target_text():
@@ -227,17 +229,19 @@ def test_dspine2_pinned_snapshot_if_present():
 
 
 def _dspine2_params(*, draft_tokens=8, max_draft_tokens=8, vps=False,
-                    body=None, head=None, markov=None, tiered=False, dcp=False):
+                    body=None, head=None, markov=None, tiered=False, dcp=False,
+                    draft_block=None):
     return replace(
         RECIPE.parameters,
         max_concurrency=32,
-        speculation=SpeculationParameters(
+        speculation=DeepSeek41SpeculationParameters(
             draft_tokens=draft_tokens,
             max_draft_tokens=max_draft_tokens,
             token_capacity=128,
             packed_verification=True,
             draft_prefix_selection="gpu",
             method="dspine2",
+            dspine2_draft_block=draft_block,
         ),
         vocabulary_parallel_sampling=vps,
         draft_quantization=DraftQuantizationParameters(
@@ -280,6 +284,20 @@ def test_dspine2_recipe_and_preparation_plumbing():
     assert narrower_manifest["deepseek41.dspine2.verify_width"] == 4
     narrow_cfg = PreparationConfig(parameters=narrower, devices=(0, 1, 2, 3), draft_checkpoint="/tmp/dspine2")
     assert narrow_cfg.draft_tokens == 3 and narrow_cfg.draft_block_size == 3
+    shared = _dspine2_params(draft_tokens=4, max_draft_tokens=4, draft_block=1)
+    shared.validate(context)
+    shared_manifest = dict((name, value) for name, _, value in shared.manifest_parameters(context))
+    assert shared_manifest["deepseek41.dspine2.draft_tokens"] == 4
+    assert shared_manifest["deepseek41.dspine2.draft_block"] == 1
+    shared_cfg = PreparationConfig(parameters=shared, devices=(0, 1, 2, 3), draft_checkpoint="/tmp/dspine2")
+    assert shared_cfg.draft_tokens == 4 and shared_cfg.draft_block_size == 1
+    with pytest.raises(UsageError, match="draft block"):
+        _dspine2_params(draft_tokens=4, max_draft_tokens=4, draft_block=5).validate(context)
+    with pytest.raises(ValueError, match="draft block"):
+        PreparationConfig(
+            parameters=_dspine2_params(draft_tokens=4, max_draft_tokens=4, draft_block=5),
+            devices=(0, 1, 2, 3), draft_checkpoint="/tmp/dspine2",
+        )
     for kwargs, match in [
         ({"draft_tokens": 9, "max_draft_tokens": 9}, "one to eight draft tokens"),
         ({"body": "mxfp8"}, "draft-body-quantization|draft precision overrides"),
