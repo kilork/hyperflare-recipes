@@ -545,7 +545,8 @@ class PreparedParallelDraftRound:
             )
         )
         self.recurrent = getattr(self.draft, "recurrent", None)
-        if self.draft is not None and self.vocabulary_parallel and self.recurrent is None:
+        if (self.draft is not None and self.vocabulary_parallel and self.recurrent is None
+                and getattr(o.weights.draft, "markov_embedding", None) is not None):
             from .dspark import PreparedMarkovEmbedding
 
             self.markov = PreparedMarkovEmbedding(o.weights, self.markov_token,
@@ -958,10 +959,14 @@ class PreparedParallelDraftRound:
                 local = torch.empty(self.draft.local_logit_shape, dtype=self.draft.local_logit_dtype,
                                     device=o.requests.histogram.device).view(b, o.block_size, -1)
                 base = local[:, o.logit_offset:o.logit_offset + w - 1]
-            transition = ({} if self.recurrent is not None else dict(
-                embedding=o.weights.draft.markov_embedding, head=o.weights.draft.markov_head,
-                stage_rows=getattr(o, "stage_markov_rows", False),
-                tile_rows=getattr(o, "markov_tile_rows", None)))
+            transition = {}
+            if (self.recurrent is None
+                    and getattr(o.weights.draft, "markov_embedding", None) is not None
+                    and getattr(o.weights.draft, "markov_head", None) is not None):
+                transition = dict(
+                    embedding=o.weights.draft.markov_embedding, head=o.weights.draft.markov_head,
+                    stage_rows=getattr(o, "stage_markov_rows", False),
+                    tile_rows=getattr(o, "markov_tile_rows", None))
             active_steps = (
                 min(w - 1, self.target_token_capacity - 1)
                 if not self.proposal_only and self.target_token_capacity < b * w
@@ -1491,14 +1496,36 @@ class PreparedParallelDraftRound:
                     base = (draft_logits if getattr(self.draft, "logit_pre_sliced", False)
                             else draft_logits[:, o.logit_offset:o.logit_offset + w - 1])
                     proposal_steps = getattr(self.full_proposal, "active_steps", w - 1)
-                    if getattr(self.full_proposal, "stage_rows", False) and getattr(self.full_proposal, "batched_finish", False):
-                        embed = o.weights.draft.markov_embedding
-                        staged = torch.zeros((proposal_steps, b, embed.shape[1]), dtype=embed.dtype, device=device)
-                    staged_kwargs = {} if staged is None else {"staged": staged}
-                    self.full_proposal.run(base, drafts, pending=markov_token, seeds=seed, offsets=base_offset,
-                        probabilities=probabilities, valid=valid, tokens=drafts,
-                        tile_masses=draft_tile_masses, token_limits=limits,
-                        **norm_kw, **conf_kw, **staged_kwargs)
+                    selector_local = getattr(self.selector, "apply_local", None)
+                    if selector_features is not None and callable(selector_local):
+                        step_gates = (
+                            self.full_proposal.prepare_proposal_step_gates(
+                                limits, valid=valid, tokens=drafts, **conf_kw
+                            )
+                            if getattr(self.full_proposal, "step_gated", False)
+                            else None
+                        )
+                        step_gate_kwargs = {"step_gates": step_gates} if step_gates is not None else {}
+                        for index in range(proposal_steps):
+                            if index == 0:
+                                step_logits = base[:, 0]
+                            else:
+                                step_logits = selector_local(markov_token, index, selector_features)
+                            expanded = step_logits[:, None, :].expand(b, max(w - 1, 1), -1)
+                            self.full_proposal.run_step(index, expanded, drafts, pending=markov_token,
+                                seeds=seed, offsets=base_offset, probabilities=probabilities, valid=valid,
+                                tokens=drafts, tile_masses=draft_tile_masses, token_limits=limits,
+                                **norm_kw, **conf_kw, **step_gate_kwargs)
+                            markov_token = drafts[:, index].clone()
+                    else:
+                        if getattr(self.full_proposal, "stage_rows", False) and getattr(self.full_proposal, "batched_finish", False):
+                            embed = o.weights.draft.markov_embedding
+                            staged = torch.zeros((proposal_steps, b, embed.shape[1]), dtype=embed.dtype, device=device)
+                        staged_kwargs = {} if staged is None else {"staged": staged}
+                        self.full_proposal.run(base, drafts, pending=markov_token, seeds=seed, offsets=base_offset,
+                            probabilities=probabilities, valid=valid, tokens=drafts,
+                            tile_masses=draft_tile_masses, token_limits=limits,
+                            **norm_kw, **conf_kw, **staged_kwargs)
                 else:
                     base = (draft_logits if getattr(self.draft, "logit_pre_sliced", False)
                             else draft_logits[:, o.logit_offset:o.logit_offset + w - 1])

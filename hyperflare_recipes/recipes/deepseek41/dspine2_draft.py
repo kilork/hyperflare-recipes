@@ -25,7 +25,7 @@ from .dspine2_draft_kernels import (
 )
 from .dspine2_spine import PreparedDSpine2SpineHop
 from .dspine2_stage import PreparedDSpine2Stage
-from .dspine2_tail import PreparedDSpine2Tail
+from .dspine2_tail import PreparedDSpine2Tail, _DSpine2TailSelector
 
 
 @dataclass(frozen=True)
@@ -59,8 +59,7 @@ class PreparedDSpine2Draft:
                  runtime=None, vocabulary_runtime=None, coordinator=None, mla_compute_mode="auto",
                  vocabulary_parallel=False, examples=None, **kwargs):
         del scratch, vocabulary_runtime, mla_compute_mode, examples, kwargs
-        if vocabulary_parallel:
-            raise ValueError("native DSpine2 currently requires full-vocabulary draft logits")
+        self.vocabulary_parallel = bool(vocabulary_parallel)
         draft = weights.draft
         g = draft.geometry
         text = weights.config.text
@@ -74,7 +73,7 @@ class PreparedDSpine2Draft:
         device = metadata.token_ids.device
         self.logit_shape = (self.tokens, self.vocab)
         self.logit_dtype = torch.bfloat16
-        self.local_logit_shape = self.logit_shape
+        self.local_logit_shape = None
         self.local_logit_dtype = torch.bfloat16
         self.final_norm_w = draft.slot0["final_norm"]
         record_numeric_tensor(self.final_norm_w)
@@ -158,8 +157,14 @@ class PreparedDSpine2Draft:
         }
         self.tail = PreparedDSpine2Tail(
             weights, metadata, session=session, name=name + ".tail",
-            workspace=workspace, device=device,
+            workspace=workspace, device=device, runtime=runtime, coordinator=coordinator,
+            vocabulary_parallel=self.vocabulary_parallel,
         )
+        self.selector = _DSpine2TailSelector(self.tail)
+        if self.vocabulary_parallel:
+            self.local_cols = int(self.tail.local_cols)
+            self.logit_shape = (self.tokens, self.local_cols)
+            self.local_logit_shape = self.logit_shape
 
     def release_outputs(self):
         return None
@@ -229,5 +234,5 @@ class PreparedDSpine2Draft:
         _, h_base = collapse_rmsnorm(
             streams, pre_mix, self.final_norm_w, self.eps, write_unnormed=True
         )
-        logits = self.tail(h_base)
-        return logits, None
+        logits, features = self.tail(h_base)
+        return logits, features

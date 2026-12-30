@@ -49,7 +49,8 @@ class PreparedDSpine2SpineHop:
             bridge["rec_gate_biases"], shared["lm_core"], shared["emb_core"],
             weights.draft.embed_weight,
         ):
-            record_numeric_tensor(tensor)
+            if isinstance(tensor, torch.Tensor):
+                record_numeric_tensor(tensor)
 
         def zeros(shape, dtype=torch.bfloat16):
             return torch.zeros(shape, dtype=dtype, device=device)

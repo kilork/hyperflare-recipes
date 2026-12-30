@@ -630,8 +630,6 @@ class DeepSeek41Parameters(RecipeParameters):
             if (self.speculation.max_draft_tokens is not None
                     and self.speculation.max_draft_tokens != 8):
                 raise UsageError("DeepSeek V4.1 DSpine2-b8 requires max_draft_tokens=8")
-            if self.vocabulary_parallel_sampling:
-                raise UsageError("DeepSeek V4.1 DSpine2 does not support --vocabulary-parallel-sampling")
             if any(value is not None for value in (
                 self.draft_quantization.draft_body_quantization,
                 self.draft_quantization.draft_head_quantization,

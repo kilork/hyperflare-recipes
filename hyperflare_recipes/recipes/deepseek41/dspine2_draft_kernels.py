@@ -444,6 +444,49 @@ def _tail_cand_dot_kernel(
 
 
 @triton.jit
+def _tail_cand_dot_fp8_kernel(
+    H_CORR, CAND_IDS, HEAD_FP8, HEAD_SCALE, SCORES,
+    H: tl.constexpr, K: tl.constexpr, VOCAB: tl.constexpr, BLOCK: tl.constexpr,
+):
+    b = tl.program_id(0).to(tl.int64)
+    k = tl.program_id(1).to(tl.int64)
+    cid = tl.load(CAND_IDS + b * K + k).to(tl.int64)
+    cid = tl.maximum(tl.minimum(cid, VOCAB - 1), 0)
+    scale = tl.load(HEAD_SCALE + cid).to(tl.float32)
+    hb = H_CORR + b * H
+    wb = HEAD_FP8 + cid * H
+    offs = tl.arange(0, BLOCK)
+    acc = tl.zeros([], dtype=tl.float32)
+    for c0 in tl.static_range(0, H, BLOCK):
+        idx = c0 + offs
+        m = idx < H
+        hv = tl.load(hb + idx, mask=m, other=0.0).to(tl.float32)
+        wv = tl.load(wb + idx, mask=m, other=0.0).to(tl.float32)
+        acc += tl.sum(hv * wv, axis=0)
+    tl.store(SCORES + b * K + k, acc * scale)
+
+
+@triton.jit
+def _tail_swiglu_add_kernel(
+    GU_H, GU_E, OUT, H: tl.constexpr, B: tl.constexpr, J: tl.constexpr,
+):
+    row = tl.program_id(0).to(tl.int64)
+    hrow = (row * (B - 1) + (J - 1)) * (2 * H)
+    erow = row * (2 * H)
+    offs = tl.arange(0, 1024)
+    for c0 in tl.static_range(0, H, 1024):
+        idx = c0 + offs
+        m = idx < H
+        gh = tl.load(GU_H + hrow + idx, mask=m, other=0.0).to(tl.float32)
+        uh = tl.load(GU_H + hrow + H + idx, mask=m, other=0.0).to(tl.float32)
+        ge = tl.load(GU_E + erow + idx, mask=m, other=0.0).to(tl.float32)
+        ue = tl.load(GU_E + erow + H + idx, mask=m, other=0.0).to(tl.float32)
+        g = gh + ge
+        u = uh + ue
+        tl.store(OUT + row * H + idx, ((g * tl.sigmoid(g)) * u).to(tl.bfloat16), mask=m)
+
+
+@triton.jit
 def _argmax_gather_kernel(SCORES, IDS, OUT, K: tl.constexpr):
     b = tl.program_id(0).to(tl.int64)
     offs = tl.arange(0, K)
@@ -464,6 +507,24 @@ def _scatter_topk_logits_kernel(LOGITS, CAND_IDS, SCORES, VOCAB: tl.constexpr, K
     cid = tl.maximum(tl.minimum(cid, VOCAB - 1), 0)
     val = tl.load(SCORES + row * K + idx, mask=m, other=0.0)
     tl.store(LOGITS + row * VOCAB + cid, val, mask=m)
+
+
+@triton.jit
+def _scatter_local_topk_logits_kernel(
+    LOGITS, CAND_IDS, SCORES, START,
+    LOCAL: tl.constexpr, VOCAB: tl.constexpr, K: tl.constexpr,
+):
+    row = tl.program_id(0).to(tl.int64)
+    start = tl.load(START).to(tl.int64)
+    k0 = tl.program_id(1).to(tl.int64) * 128
+    offs = tl.arange(0, 128)
+    idx = k0 + offs
+    m = idx < K
+    cid = tl.load(CAND_IDS + row * K + idx, mask=m, other=0).to(tl.int64)
+    local = cid - start
+    valid = m & (cid >= 0) & (cid < VOCAB) & (local >= 0) & (local < LOCAL)
+    val = tl.load(SCORES + row * K + idx, mask=m, other=0.0)
+    tl.store(LOGITS + row * LOCAL + tl.maximum(local, 0), val, mask=valid)
 
 
 @triton.jit

@@ -258,11 +258,22 @@ def load_dspine2_draft_weights(
         if target_manifest is None:
             raise ValueError("DSpine2 weight loading needs head_full or target_manifest")
         head_full = load_dspine2_head_full(target_manifest, device, progress=progress)
+    from hyperflare_recipes.components.vocabulary import mxfp8_draft_head
+    from ignition.preparation.tensor_metadata import record_numeric_tensor
+
+    def _mxfp8_tail(name, tensor):
+        if (tensor.ndim != 2 or tensor.dtype != torch.bfloat16
+                or tensor.shape[0] % 64 or tensor.shape[1] % 128):
+            raise ValueError(
+                f"DSpine2 {name} shape {tuple(tensor.shape)} is not MXFP8 aligned"
+            )
+        return mxfp8_draft_head(tensor.contiguous())
+
     embed = target_weights.embedding
     hidden = int(text["hidden_size"])
     core_ids = bridge["core_ids"].to(device=device, dtype=torch.long)
     emb_core = persistent_copy(embed.index_select(0, core_ids))
-    lm_core = persistent_copy(head_full.index_select(0, core_ids))
+    lm_core = _mxfp8_tail("spine_lm_core", head_full.index_select(0, core_ids))
     swa_fused = persistent_copy(torch.cat([
         (stage.swa["wkv"].float() * stage.swa["in_norm"].float()).to(torch.bfloat16).contiguous()
         for stage in stages
@@ -271,21 +282,62 @@ def load_dspine2_draft_weights(
         (stage.swa["kv_norm"].float() * stage.swa["gate"].float()).to(torch.bfloat16).contiguous()
         for stage in stages
     ]).contiguous())
+    # Quantize the small spine projections once; they are read every draft round.
+    for key in ("pfx_q", "pfx_k", "pfx_v"):
+        bridge[key] = _mxfp8_tail("spine_" + key, bridge[key])
+    for key in ("read_gate", "read_down", "read_up", "write_projs"):
+        bridge[key] = tuple(
+            _mxfp8_tail(f"spine_{key}_{i}", tensor)
+            for i, tensor in enumerate(bridge[key])
+        )
+
     gate_proj = bridge["tail_gate_proj"]
     up_proj = bridge["tail_up_proj"]
+
+    tail_gu_h = _mxfp8_tail(
+        "tail_gu_h", torch.cat((gate_proj[:, :hidden], up_proj[:, :hidden]), dim=0)
+    )
+    tail_gu_e = _mxfp8_tail(
+        "tail_gu_e", torch.cat((gate_proj[:, hidden:], up_proj[:, hidden:]), dim=0)
+    )
+    tail_down = _mxfp8_tail("tail_down", bridge["tail_down_proj"])
+    target_head = getattr(target_weights, "head", None)
+    head_local = None
+    if (isinstance(target_head, torch.Tensor) and target_head.ndim == 2
+            and target_head.shape[1] == hidden and target_head.shape[0] % 64 == 0
+            and hidden % 128 == 0 and target_head.dtype == torch.bfloat16):
+        head_local = mxfp8_draft_head(target_head.contiguous())
+
+    # Row-wise FP8 cache for the replicated tail candidate scorer.
+    rows, cols = int(head_full.shape[0]), int(head_full.shape[1])
+    head_fp8 = persistent_empty((rows, cols), dtype=torch.float8_e4m3fn, device=head_full.device)
+    head_scale = persistent_empty((rows,), dtype=torch.float32, device=head_full.device)
+    step = max(1, min(rows, 2048))
+    for start in range(0, rows, step):
+        end = min(start + step, rows)
+        block = head_full[start:end].float()
+        scale = block.abs().amax(dim=1).clamp_min(1e-12) * (1.0 / 448.0)
+        head_fp8[start:end].copy_(
+            (block / scale[:, None]).clamp(-448.0, 448.0).to(torch.float8_e4m3fn)
+        )
+        head_scale[start:end].copy_(scale)
+
     shared = {
         "emb_core": emb_core,
         "lm_core": lm_core,
         "swa_fused": swa_fused,
         "swa_kv_scale": swa_kv_scale,
-        "tail_gate_h": persistent_copy(gate_proj[:, :hidden].contiguous()),
-        "tail_gate_e": persistent_copy(gate_proj[:, hidden:].contiguous()),
-        "tail_up_h": persistent_copy(up_proj[:, :hidden].contiguous()),
-        "tail_up_e": persistent_copy(up_proj[:, hidden:].contiguous()),
+        "tail_gu_h": tail_gu_h,
+        "tail_gu_e": tail_gu_e,
+        "tail_down": tail_down,
+        "head_fp8": head_fp8,
+        "head_scale": head_scale,
     }
-    for tensor in (*shared.values(),):
-        from ignition.preparation.tensor_metadata import record_numeric_tensor
-        record_numeric_tensor(tensor)
+    if head_local is not None:
+        shared["head_local"] = head_local
+    for tensor in shared.values():
+        if isinstance(tensor, torch.Tensor):
+            record_numeric_tensor(tensor)
     allocated = allocated_tensor_bytes(device) - before
     result = DSpine2DraftWeights(
         config, geometry, stages, slot0, aux_fusion, bridge, shared, embed, head_full, allocated

@@ -266,6 +266,7 @@ def test_dspine2_recipe_and_preparation_plumbing():
     assert manifest["deepseek41.dspine2.draft_tokens"] == 8
     assert manifest["deepseek41.dspine2.verify_width"] == 9
 
+    _dspine2_params(vps=True).validate(context)
     cfg = PreparationConfig(parameters=params, devices=(0, 1, 2, 3), draft_checkpoint="/tmp/dspine2")
     assert cfg.is_dspine2 and not cfg.is_dfly2
     assert cfg.draft_tokens == 8 and cfg.draft_block_size == 8
@@ -274,7 +275,6 @@ def test_dspine2_recipe_and_preparation_plumbing():
 
     for kwargs, match in [
         ({"draft_tokens": 7, "max_draft_tokens": 7}, "exactly eight draft tokens"),
-        ({"vps": True}, "vocabulary-parallel-sampling"),
         ({"body": "mxfp8"}, "draft-body-quantization|draft precision overrides"),
         ({"tiered": True}, "--enable-offload"),
         ({"dcp": True}, "DCP|--dcp"),

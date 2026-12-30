@@ -598,8 +598,6 @@ class PreparationConfig(BasePreparationConfig):
                 raise ValueError("DeepSeek V4.1 DSpine2-b8 requires exactly eight draft tokens")
             if not self.draft_checkpoint:
                 raise ValueError("DeepSeek V4.1 DSpine2 requires a resolved draft checkpoint")
-            if self.vocabulary_parallel_sampling:
-                raise ValueError("DeepSeek V4.1 DSpine2 does not support --vocabulary-parallel-sampling")
             if any(value is not None for value in (
                 self.draft_body_quantization,
                 self.draft_head_quantization,
