@@ -387,10 +387,10 @@ def _tail_embed_norm_kernel(EMBED, IDS, NORM_W, OUT, H: tl.constexpr, EPS: tl.co
 @triton.jit
 def _tail_align_kernel(
     H_BASE, DOWN, TS1, OUT,
-    B: tl.constexpr, H: tl.constexpr, BLOCK: tl.constexpr, J: tl.constexpr,
+    SLOTS: tl.constexpr, H: tl.constexpr, BLOCK: tl.constexpr, J: tl.constexpr,
 ):
     row = tl.program_id(0).to(tl.int64)
-    base = H_BASE + (row * 8 + J) * H
+    base = H_BASE + (row * SLOTS + J) * H
     down = DOWN + row * H
     out = OUT + row * H
     offs = tl.arange(0, BLOCK)

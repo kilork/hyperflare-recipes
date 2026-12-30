@@ -28,8 +28,8 @@ class PreparedDSpine2SpineHop:
     def __init__(self, weights, metadata, *, hop, session, name, workspace, u_state, device):
         g = weights.draft.geometry
         b = int(metadata.starts.numel())
-        block = int(g.block_size)
-        tokens = b * block
+        tokens = int(metadata.token_ids.numel())
+        block = tokens // b
         rows = b * (block - 1)
         h = int(g.hidden_size)
         rank = int(g.spine_translator_rank)

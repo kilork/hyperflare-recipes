@@ -56,8 +56,8 @@ class PreparedDSpine2Stage:
         g = draft.geometry
         text = weights.config.text
         self.batch = int(metadata.starts.numel())
-        self.block = int(g.block_size)
-        self.tokens = self.batch * self.block
+        self.tokens = int(metadata.token_ids.numel())
+        self.block = self.tokens // self.batch
         self.hidden = int(g.hidden_size)
         self.eps = float(text["rms_norm_eps"])
         self.hc_eps = float(text.get("hc_eps", 1e-6))
@@ -234,7 +234,8 @@ class PreparedDSpine2Stage:
                 attn_out, streams, post, comb, attn_mix, streams_post, h_pre,
                 X_S0=h, S_S0=4 * h, S_S1=h, PRE_S0=4, H=h, BLOCK_D=1024, num_warps=4,
             )
-            spine.run(h_pre, anchor_ids, streams_post, attn_mix)
+            if self.block > 1:
+                spine.run(h_pre, anchor_ids, streams_post, attn_mix)
             res_streams, post_f, comb_f, norm_f = self.ffn_hc(
                 streams_post, pre_mix=attn_mix, pre_out=next_pre
             )

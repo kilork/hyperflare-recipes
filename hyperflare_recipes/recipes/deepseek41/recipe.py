@@ -91,8 +91,10 @@ class DeepSeek41SpeculationParameters(SpeculationParameters):
 
     def resolve(self, args, configuration, alias: str, context: ParameterContext):
         if getattr(args, "speculative_method", None) == "dspine2":
+            requested = getattr(args, "mtp_draft_tokens", None)
+            draft_tokens = 8 if requested is None else int(requested)
             return SpeculationParameters.resolve(
-                replace(self, draft_tokens=8, max_draft_tokens=8),
+                replace(self, draft_tokens=draft_tokens, max_draft_tokens=8),
                 args, configuration, alias, context,
             )
         return super().resolve(args, configuration, alias, context)
@@ -625,11 +627,11 @@ class DeepSeek41Parameters(RecipeParameters):
                 error_cls=UsageError,
             )
         if self.speculation is not None and self.speculation.method == "dspine2":
-            if self.speculation.draft_tokens != 8:
-                raise UsageError("DeepSeek V4.1 DSpine2-b8 requires exactly eight draft tokens")
+            if not 1 <= self.speculation.draft_tokens <= 8:
+                raise UsageError("DeepSeek V4.1 DSpine2 supports one to eight draft tokens")
             if (self.speculation.max_draft_tokens is not None
-                    and self.speculation.max_draft_tokens != 8):
-                raise UsageError("DeepSeek V4.1 DSpine2-b8 requires max_draft_tokens=8")
+                    and not self.speculation.draft_tokens <= self.speculation.max_draft_tokens <= 8):
+                raise UsageError("DeepSeek V4.1 DSpine2 max_draft_tokens must be between draft_tokens and 8")
             if any(value is not None for value in (
                 self.draft_quantization.draft_body_quantization,
                 self.draft_quantization.draft_head_quantization,
@@ -962,8 +964,8 @@ class DeepSeek41Parameters(RecipeParameters):
                 ("deepseek41.dspine2.repository", ParameterScope.DEPLOYMENT, DSPINE2_REPOSITORY),
                 ("deepseek41.dspine2.revision", ParameterScope.DEPLOYMENT, DSPINE2_REVISION),
                 ("deepseek41.dspine2.draft_bytes", ParameterScope.DRAFT_WEIGHT, DSPINE2_WEIGHT_BYTES),
-                ("deepseek41.dspine2.draft_tokens", ParameterScope.DRAFT_WEIGHT, 8),
-                ("deepseek41.dspine2.verify_width", ParameterScope.DRAFT_WEIGHT, 9),
+                ("deepseek41.dspine2.draft_tokens", ParameterScope.DRAFT_WEIGHT, self.speculation.draft_tokens),
+                ("deepseek41.dspine2.verify_width", ParameterScope.DRAFT_WEIGHT, self.speculation.draft_tokens + 1),
             ])
         policy = self.resolve_policy(context)
         if policy.has_non_legacy_target_weight_layout(steering_sidecar_sha256=steering_sha):

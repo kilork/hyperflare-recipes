@@ -37,8 +37,8 @@ class PreparedDSpine2Tail:
         shared = draft.shared
         self.weights = weights
         self.b = int(metadata.starts.numel())
-        self.block = int(g.block_size)
-        self.tokens = self.b * self.block
+        self.tokens = int(metadata.token_ids.numel())
+        self.block = self.tokens // self.b
         self.hidden = int(g.hidden_size)
         self.vocab = int(g.vocab_size)
         self.k_cand = int(draft.config.pass1_topk_cand)
@@ -131,21 +131,25 @@ class PreparedDSpine2Tail:
                 session=session, name=name + ".pass1_full", workspace=workspace,
             ).functional(session=session)
 
-        hn_tpl = zeros((rows, self.hidden))
-        self.gu_h = prepare_projection(
-            hn_tpl, shared["tail_gu_h"], zeros((rows, 2 * self.hidden)),
-            session=session, name=name + ".gu_h", workspace=workspace,
-        ).functional(session=session)
-        en_tpl = zeros((self.b, self.hidden))
-        self.gu_e = prepare_projection(
-            en_tpl, shared["tail_gu_e"], zeros((self.b, 2 * self.hidden)),
-            session=session, name=name + ".gu_e", workspace=workspace,
-        ).functional(session=session)
-        self.down = prepare_projection(
-            zeros((self.b, self.hidden)), shared["tail_down"],
-            zeros((self.b, self.hidden)),
-            session=session, name=name + ".tail_down", workspace=workspace,
-        ).functional(session=session)
+        self.gu_h = None
+        self.gu_e = None
+        self.down = None
+        if self.block > 1:
+            hn_tpl = zeros((rows, self.hidden))
+            self.gu_h = prepare_projection(
+                hn_tpl, shared["tail_gu_h"], zeros((rows, 2 * self.hidden)),
+                session=session, name=name + ".gu_h", workspace=workspace,
+            ).functional(session=session)
+            en_tpl = zeros((self.b, self.hidden))
+            self.gu_e = prepare_projection(
+                en_tpl, shared["tail_gu_e"], zeros((self.b, 2 * self.hidden)),
+                session=session, name=name + ".gu_e", workspace=workspace,
+            ).functional(session=session)
+            self.down = prepare_projection(
+                zeros((self.b, self.hidden)), shared["tail_down"],
+                zeros((self.b, self.hidden)),
+                session=session, name=name + ".tail_down", workspace=workspace,
+            ).functional(session=session)
         for tensor in (
             bridge["tail_h_norm"], bridge["tail_embed_norm"], bridge["tail_scales"],
         ):
@@ -193,13 +197,15 @@ class PreparedDSpine2Tail:
         )
         device = h_base.device
         topk_vals, topk_ids = self._pass1(h_base)
-        h_slots = h_base.view(b, block, h)[:, 1:, :].contiguous().reshape(b * (block - 1), h)
-        hn = torch.empty_like(h_slots)
-        torch.library.wrap_triton(_rmsnorm_weight_kernel)[(b * (block - 1),)](
-            h_slots, self.tail_h_norm_w, hn,
-            ROW_STRIDE=h, H=h, EPS=self.bridge_eps, num_warps=8,
-        )
-        gu_h_all = self.gu_h(hn)
+        gu_h_all = None
+        if block > 1:
+            h_slots = h_base.view(b, block, h)[:, 1:, :].contiguous().reshape(b * (block - 1), h)
+            hn = torch.empty_like(h_slots)
+            torch.library.wrap_triton(_rmsnorm_weight_kernel)[(b * (block - 1),)](
+                h_slots, self.tail_h_norm_w, hn,
+                ROW_STRIDE=h, H=h, EPS=self.bridge_eps, num_warps=8,
+            )
+            gu_h_all = self.gu_h(hn)
         if self.vocabulary_parallel:
             logits = torch.full((tokens, self.local_cols), -1.0e4, dtype=torch.bfloat16, device=device)
             torch.library.wrap_triton(_scatter_local_topk_logits_kernel)[(tokens, triton.cdiv(k, 128))](
@@ -241,7 +247,7 @@ class PreparedDSpine2Tail:
         h_corr = torch.empty((b, h), dtype=torch.bfloat16, device=device)
         torch.library.wrap_triton(_tail_align_kernel)[(b,)](
             h_base, down_out, self.tail_ts1, h_corr,
-            B=b, H=h, BLOCK=1024, J=j, num_warps=8,
+            SLOTS=self.block, H=h, BLOCK=1024, J=j, num_warps=8,
         )
         cand_ids = topk_ids[:, j, :].contiguous()
         scores = torch.empty((b, k), dtype=torch.float32, device=device)

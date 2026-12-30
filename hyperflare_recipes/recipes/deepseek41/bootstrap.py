@@ -594,8 +594,8 @@ class PreparationConfig(BasePreparationConfig):
                 or self.draft_body_quantization is not None) and (not self.dspark or self.draft_tokens < 1):
             raise ValueError("draft precision overrides require positive learned draft depth")
         if self.is_dspine2:
-            if self.draft_tokens != 8:
-                raise ValueError("DeepSeek V4.1 DSpine2-b8 requires exactly eight draft tokens")
+            if not 1 <= self.draft_tokens <= 8:
+                raise ValueError("DeepSeek V4.1 DSpine2 supports one to eight draft tokens")
             if not self.draft_checkpoint:
                 raise ValueError("DeepSeek V4.1 DSpine2 requires a resolved draft checkpoint")
             if any(value is not None for value in (

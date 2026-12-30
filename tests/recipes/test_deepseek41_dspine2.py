@@ -273,8 +273,15 @@ def test_dspine2_recipe_and_preparation_plumbing():
     assert cfg.all_reduce_tokens == max(cfg.request_capacity * 8,
                                         *(c for c in cfg.prefill_capacities if c < 512))
 
+    narrower = _dspine2_params(draft_tokens=3, max_draft_tokens=3)
+    narrower.validate(context)
+    narrower_manifest = dict((name, value) for name, _, value in narrower.manifest_parameters(context))
+    assert narrower_manifest["deepseek41.dspine2.draft_tokens"] == 3
+    assert narrower_manifest["deepseek41.dspine2.verify_width"] == 4
+    narrow_cfg = PreparationConfig(parameters=narrower, devices=(0, 1, 2, 3), draft_checkpoint="/tmp/dspine2")
+    assert narrow_cfg.draft_tokens == 3 and narrow_cfg.draft_block_size == 3
     for kwargs, match in [
-        ({"draft_tokens": 7, "max_draft_tokens": 7}, "exactly eight draft tokens"),
+        ({"draft_tokens": 9, "max_draft_tokens": 9}, "one to eight draft tokens"),
         ({"body": "mxfp8"}, "draft-body-quantization|draft precision overrides"),
         ({"tiered": True}, "--enable-offload"),
         ({"dcp": True}, "DCP|--dcp"),
@@ -282,8 +289,8 @@ def test_dspine2_recipe_and_preparation_plumbing():
         bad = _dspine2_params(**kwargs)
         with pytest.raises(UsageError, match=match):
             bad.validate(context)
-    bad = _dspine2_params(draft_tokens=7, max_draft_tokens=7)
-    with pytest.raises(ValueError, match="exactly eight draft tokens"):
+    bad = _dspine2_params(draft_tokens=9, max_draft_tokens=9)
+    with pytest.raises(ValueError, match="one to eight draft tokens"):
         PreparationConfig(parameters=bad, devices=(0, 1, 2, 3), draft_checkpoint="/tmp/dspine2")
     with pytest.raises(ValueError, match="resolved draft checkpoint"):
         PreparationConfig(parameters=params, devices=(0, 1, 2, 3))

@@ -65,8 +65,12 @@ class PreparedDSpine2Draft:
         text = weights.config.text
         self.weights, self.pool, self.metadata = weights, pool, metadata
         self.b = int(metadata.starts.numel())
-        self.block = int(g.block_size)
-        self.tokens = self.b * self.block
+        self.tokens = int(metadata.token_ids.numel())
+        self.block = self.tokens // self.b
+        if not 1 <= self.block <= int(g.block_size):
+            raise ValueError(
+                f"DSpine2 draft block has {self.block} slots for {self.tokens} tokens and {self.b} batch rows"
+            )
         self.hidden = int(g.hidden_size)
         self.vocab = int(g.vocab_size)
         self.eps = float(text["rms_norm_eps"])
@@ -112,18 +116,33 @@ class PreparedDSpine2Draft:
             cat_tpl, slot0["eh_proj"], zeros((self.b, self.hidden)),
             session=session, name=name + ".slot_eh", workspace=workspace,
         ).functional(session=session)
-        self.ctx_down = prepare_projection(
-            cat_tpl, slot0["ctx_down"], zeros((self.b, (self.block - 1) * 512)),
-            session=session, name=name + ".ctx_down", workspace=workspace,
-        ).functional(session=session)
-        self.ctx_up = BatchedUnquantizedProjection(
-            zeros((self.block - 1, self.b, 512)), slot0["ctx_up"],
-            zeros((self.block - 1, self.b, self.hidden)), major="n",
-            session=session, name=name + ".ctx_up",
-        ).functional(session=session)
-        self.slot_embed = slot0["slot_embed"]
+        self.ctx_down = None
+        self.ctx_up = None
+        self.slot_embed = None
+        if self.block > 1:
+            ctx_down_weight = slot0["ctx_down"][: (self.block - 1) * 512]
+            ctx_up_weight = slot0["ctx_up"][: self.block - 1]
+            slot_embed = slot0["slot_embed"][:, : self.block - 1]
+            if self.block < int(g.block_size):
+                ctx_down_weight = persistent_copy(ctx_down_weight.contiguous())
+                ctx_up_weight = persistent_copy(ctx_up_weight.contiguous())
+                slot_embed = persistent_copy(slot_embed.contiguous())
+                record_numeric_tensor(ctx_down_weight)
+                record_numeric_tensor(ctx_up_weight)
+                record_numeric_tensor(slot_embed)
+            self.ctx_down = prepare_projection(
+                cat_tpl, ctx_down_weight, zeros((self.b, (self.block - 1) * 512)),
+                session=session, name=name + ".ctx_down", workspace=workspace,
+            ).functional(session=session)
+            self.ctx_up = BatchedUnquantizedProjection(
+                zeros((self.block - 1, self.b, 512)), ctx_up_weight,
+                zeros((self.block - 1, self.b, self.hidden)), major="n",
+                session=session, name=name + ".ctx_up",
+            ).functional(session=session)
+            self.slot_embed = slot_embed
         self.slot_gate = slot0["gate"]
-        record_numeric_tensor(self.slot_embed)
+        if self.slot_embed is not None:
+            record_numeric_tensor(self.slot_embed)
         record_numeric_tensor(self.slot_gate)
 
         rotary = CompressedRotary(weights.config, device)
@@ -148,13 +167,13 @@ class PreparedDSpine2Draft:
             (self.b, self.block, int(g.spine_dim)), dtype=torch.float32, device=device
         ))
         record_numeric_tensor(u_state)
-        self.spines = {
+        self.spines = ({} if self.block == 1 else {
             stage_id: PreparedDSpine2SpineHop(
                 weights, metadata, hop=hop, session=session,
                 name=f"{name}.spine{hop}", workspace=workspace, u_state=u_state, device=device,
             )
             for hop, stage_id in enumerate(g.qsp_hop_stages)
-        }
+        })
         self.tail = PreparedDSpine2Tail(
             weights, metadata, session=session, name=name + ".tail",
             workspace=workspace, device=device, runtime=runtime, coordinator=coordinator,
@@ -191,24 +210,25 @@ class PreparedDSpine2Draft:
         delta = torch.where(valid[:, None], delta, torch.zeros_like(delta))
         slot0_fused = (raw_slot0.float() + delta).to(torch.bfloat16)
         blocks = torch.cat((slot0_fused.unsqueeze(1), raw_emb[:, 1:, :]), dim=1)
-        anchor_rms = blocks[:, :1, :].float().square().mean(-1, keepdim=True).clamp_min(1e-6).sqrt()
-        slot_delta = anchor_rms * self.slot_embed.t().float().unsqueeze(0)
-        blocks = torch.cat(
-            (blocks[:, :1, :], (blocks[:, 1:, :].float() + slot_delta).to(torch.bfloat16)), dim=1
-        )
-        anchor_rms_raw = raw_slot0.float().square().mean(-1, keepdim=True).clamp_min(1e-6).sqrt()
-        ctx_e = self.ctx_enorm(raw_slot0)
-        ctx_h = self.ctx_hnorm(last_hidden)
-        ctx_h = torch.where(valid[:, None], ctx_h, torch.zeros_like(ctx_h))
-        latent = self.ctx_down(torch.cat((ctx_e, ctx_h), dim=-1))
-        act = torch.empty_like(latent)
-        torch.library.wrap_triton(_silu_kernel)[(b,)](latent, act, N=(block - 1) * 512, num_warps=8)
-        latents = act.view(b, block - 1, 512).transpose(0, 1).contiguous()
-        deltas = self.ctx_up(latents).transpose(0, 1).float()
-        prior = anchor_rms_raw.unsqueeze(1) * deltas
-        blocks = torch.cat(
-            (blocks[:, :1, :], (blocks[:, 1:, :].float() + prior).to(torch.bfloat16)), dim=1
-        )
+        if block > 1:
+            anchor_rms = blocks[:, :1, :].float().square().mean(-1, keepdim=True).clamp_min(1e-6).sqrt()
+            slot_delta = anchor_rms * self.slot_embed.t().float().unsqueeze(0)
+            blocks = torch.cat(
+                (blocks[:, :1, :], (blocks[:, 1:, :].float() + slot_delta).to(torch.bfloat16)), dim=1
+            )
+            anchor_rms_raw = raw_slot0.float().square().mean(-1, keepdim=True).clamp_min(1e-6).sqrt()
+            ctx_e = self.ctx_enorm(raw_slot0)
+            ctx_h = self.ctx_hnorm(last_hidden)
+            ctx_h = torch.where(valid[:, None], ctx_h, torch.zeros_like(ctx_h))
+            latent = self.ctx_down(torch.cat((ctx_e, ctx_h), dim=-1))
+            act = torch.empty_like(latent)
+            torch.library.wrap_triton(_silu_kernel)[(b,)](latent, act, N=(block - 1) * 512, num_warps=8)
+            latents = act.view(b, block - 1, 512).transpose(0, 1).contiguous()
+            deltas = self.ctx_up(latents).transpose(0, 1).float()
+            prior = anchor_rms_raw.unsqueeze(1) * deltas
+            blocks = torch.cat(
+                (blocks[:, :1, :], (blocks[:, 1:, :].float() + prior).to(torch.bfloat16)), dim=1
+            )
         streams = blocks.reshape(tokens, h)[:, None, :].expand(-1, 4, -1).contiguous()
         pre_mix = torch.zeros((tokens, 4), dtype=torch.float32, device=device)
         pre_mix[:, 0].fill_(1.0)
