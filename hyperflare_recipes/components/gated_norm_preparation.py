@@ -51,6 +51,9 @@ def compile_norm(payload, warps, ordinal):
         return launch_triton(_gated_rms_norm, grid, *args, **options)
 
 
+_COMPILE_OPTIONS = frozenset({"num_warps", "launch_pdl"})
+
+
 @dataclass(frozen=True)
 class State:
     query: Query
@@ -59,7 +62,7 @@ class State:
 
     def run(self, tensors):
         args, options, grid = _launch_arguments(tensors, self.query, self.warps)
-        self.program[grid](*args, *(value for key, value in options.items() if key != "num_warps"))
+        self.program[grid](*args, *(value for key, value in options.items() if key not in _COMPILE_OPTIONS))
 
 
 @torch.library.custom_op("flare::gated_rms_norm", mutates_args=("output",))
@@ -79,17 +82,19 @@ def declare_norm(args, options, *, session, name):
     query = Query(tuple((tuple(t.shape), tuple(t.stride()), str(t.dtype).removeprefix("torch."))
                         for t in tensors), tuple((k, v) for k, v in options.items() if k != "num_warps"))
     payload = CONTRACT.encode_query(query)
-    ordinal = tensors[0].device.index
+    device = tensors[0].device
 
     def materialize(warps):
+        ordinal = torch.cuda.current_device() if device.type == "cuda" and device.index is None else device.index
         program = compile_norm(payload, warps, ordinal)
         load_programs(program)
         return attach_programs(State(query, warps, program), program)
 
-    plan = native_plan(contract=CONTRACT, query=query, device=tensors[0].device,
+    plan = native_plan(contract=CONTRACT, query=query, device=device,
         scratch_bytes=lambda t: 0, materialize=materialize,
         compile_jobs=lambda t, d: (CompileJob.create(
-            "hyperflare_recipes.components.gated_norm_preparation:compile_norm", payload, t, d.ordinal),))
+            "hyperflare_recipes.components.gated_norm_preparation:compile_norm",
+            payload, t, CompileJob.DEVICE_ORDINAL),))
 
     def benchmark(state):
         def inputs():

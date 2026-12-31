@@ -446,23 +446,11 @@ def test_ovis_ocr3_megakernel_parity_and_reduced_grid_clamp(
         if full_res is None:
             full_res, full_state, full_k, full_v = res_run, state_run, k_run, v_run
         else:
-            grid_atol = 6.5e-2
-            grid_rtol = 3e-2
-            grid_kv_atol = 0.26 if kv_fp8 else 6.5e-2
-            grid_kv_rtol = 0.13 if kv_fp8 else 3e-2
-            torch.testing.assert_close(res_run.float(), full_res.float(), atol=grid_atol, rtol=grid_rtol)
-            for seq in range(batch_size):
-                sr = int(problem["state_rows"][seq].item())
-                row_a = state_run[sr]
-                row_b = full_state[sr]
-                for gi in range(ovis_mg.NUM_GDN_LAYERS):
-                    ro = gdn_offsets[18 + gi]
-                    rec_a = row_a[ro : ro + 16 * 128 * 128 * 4].view(torch.float32)
-                    rec_b = row_b[ro : ro + 16 * 128 * 128 * 4].view(torch.float32)
-                    torch.testing.assert_close(rec_a, rec_b, atol=1e-2, rtol=1e-2)
+            assert torch.equal(res_run, full_res), f"reduced grid {grid_ctas} diverged from {full_ctas}"
+            assert torch.equal(state_run, full_state), f"reduced grid {grid_ctas} state diverged from {full_ctas}"
             for fi in range(ovis_mg.NUM_FULL_LAYERS):
-                torch.testing.assert_close(k_run[fi].float(), full_k[fi].float(), atol=grid_kv_atol, rtol=grid_kv_rtol)
-                torch.testing.assert_close(v_run[fi].float(), full_v[fi].float(), atol=grid_kv_atol, rtol=grid_kv_rtol)
+                assert torch.equal(k_run[fi], full_k[fi]), f"reduced grid {grid_ctas} K[{fi}] diverged"
+                assert torch.equal(v_run[fi], full_v[fi]), f"reduced grid {grid_ctas} V[{fi}] diverged"
 
 
 def test_ovis_ocr3_megakernel_cuda_graph_cooperative_policy():
@@ -614,16 +602,20 @@ def test_ovis_ocr3_single_layer_tight_parity(active_layer: int):
         torch.testing.assert_close(v_run[fi].float(), ref_v[fi].float(), atol=1e-2, rtol=1e-2)
 
 
-@pytest.mark.parametrize("quantized", [False, True], ids=["bf16", "mxfp8-fp8kv"])
-def test_ovis_ocr3_megakernel_torch_compile_fullgraph(quantized: bool):
-    """Compare eager and fullgraph Inductor decode using the same weights and KV history."""
+@pytest.mark.parametrize(
+    ("is_mxfp8", "kv_fp8"),
+    [(False, False), (True, False), (True, True)],
+    ids=["bf16", "mxfp8-bf16kv", "mxfp8-fp8kv"],
+)
+def test_ovis_ocr3_megakernel_torch_compile_fullgraph(is_mxfp8: bool, kv_fp8: bool):
+    """Verify repeatable bitwise parity between eager and fullgraph Inductor decode."""
     device = torch.device("cuda", 0)
     batch_size = 1
     problem = _make_synthetic_problem(
         device,
         batch_size=batch_size,
-        is_mxfp8=quantized,
-        kv_fp8=quantized,
+        is_mxfp8=is_mxfp8,
+        kv_fp8=kv_fp8,
         history_lens=(133,),
         fresh_flags=(False,),
     )
@@ -652,22 +644,44 @@ def test_ovis_ocr3_megakernel_torch_compile_fullgraph(quantized: bool):
         )
         return res_buf
 
-    res_eager = problem["residual"].clone()
-    st_eager = problem["pool"].backing.clone()
-    scr_eager = torch.zeros((scratch_bytes,), dtype=torch.uint8, device=device)
-    k_eager = tuple(k.clone() for k in problem["k_caches"])
-    v_eager = tuple(v.clone() for v in problem["v_caches"])
-    run_once(res_eager, st_eager, scr_eager, *k_eager, *v_eager)
+    def fresh_inputs():
+        return (
+            problem["residual"].clone(),
+            problem["pool"].backing.clone(),
+            tuple(k.clone() for k in problem["k_caches"]),
+            tuple(v.clone() for v in problem["v_caches"]),
+        )
 
-    res_comp = problem["residual"].clone()
-    st_comp = problem["pool"].backing.clone()
-    scr_comp = torch.zeros((scratch_bytes,), dtype=torch.uint8, device=device)
-    k_comp = tuple(k.clone() for k in problem["k_caches"])
-    v_comp = tuple(v.clone() for v in problem["v_caches"])
+    def make_poisoned_scratch():
+        # Only the 256-byte cooperative barrier region requires initial zeroing;
+        # poison the remaining scratch (including per-split FP32 partial buffers)
+        # with 0xFF (NaN) to verify overwrite-before-read across repeated launches.
+        scr = torch.zeros((scratch_bytes,), dtype=torch.uint8, device=device)
+        scr[256:].fill_(0xFF)
+        return scr
+
     compiled_fn = torch.compile(run_once, fullgraph=True)
-    compiled_fn(res_comp, st_comp, scr_comp, *k_comp, *v_comp)
+    scr_eager = make_poisoned_scratch()
+    scr_comp = make_poisoned_scratch()
+
+    res_eager_0, st_eager_0, k_eager_0, v_eager_0 = fresh_inputs()
+    run_once(res_eager_0, st_eager_0, scr_eager, *k_eager_0, *v_eager_0)
     torch.cuda.synchronize(device)
-    torch.testing.assert_close(res_comp.float(), res_eager.float(), atol=6.5e-2, rtol=3e-2)
+    assert torch.isfinite(res_eager_0).all()
+
+    for _ in range(5):
+        res_eager, st_eager, k_eager, v_eager = fresh_inputs()
+        run_once(res_eager, st_eager, scr_eager, *k_eager, *v_eager)
+        res_comp, st_comp, k_comp, v_comp = fresh_inputs()
+        compiled_fn(res_comp, st_comp, scr_comp, *k_comp, *v_comp)
+        torch.cuda.synchronize(device)
+        assert torch.equal(res_eager, res_eager_0)
+        assert torch.equal(st_eager, st_eager_0)
+        assert torch.equal(res_comp, res_eager_0)
+        assert torch.equal(st_comp, st_eager_0)
+        for fi in range(ovis_mg.NUM_FULL_LAYERS):
+            assert torch.equal(k_comp[fi], k_eager_0[fi])
+            assert torch.equal(v_comp[fi], v_eager_0[fi])
 
 
 def test_ovis_ocr3_vision_sm120_fp8_attn():
@@ -726,9 +740,9 @@ def test_ovis_ocr3_vision_sm120_fp8_attn():
     with pytest.raises(ValueError, match="contiguous float32 sin"):
         ovis_ck.cute_vision_qkv_rope_split(qkv, cos, sin.to(torch.bfloat16), q_bf16, k_bf16, v_bf16)
 
-    if torch.cuda.get_device_capability(device) != (12, 0):
+    if torch.cuda.get_device_capability(device) not in ((12, 0), (12, 1)):
         out.fill_(float("nan"))
-        with pytest.raises(ValueError, match="requires SM120"):
+        with pytest.raises(ValueError, match="requires SM120 or SM121"):
             ovis_ck.cute_vision_sm120_fp8_attn(q_fp8, k_fp8, v_fp8, cu, out, 128)
         assert torch.isnan(out).all()
         return
@@ -1051,8 +1065,8 @@ def test_ovis_ocr3_attn_output_gate_and_mxfp8():
 def test_ovis_ocr3_prepared_vision_module_end_to_end(mxfp8_vit: bool, use_fp8_attn: bool):
     """Exercise PreparedVision across all 12 ViT blocks + 2x2 Spatial PatchMerger."""
     device = torch.device("cuda", 0)
-    if use_fp8_attn and torch.cuda.get_device_capability(device) != (12, 0):
-        pytest.skip("FP8 vision attention requires SM120")
+    if use_fp8_attn and torch.cuda.get_device_capability(device) not in ((12, 0), (12, 1)):
+        pytest.skip("FP8 vision attention requires SM120 or SM121")
 
     gen = torch.Generator(device=device).manual_seed(4010 + int(mxfp8_vit))
     cap = 512
@@ -1405,3 +1419,222 @@ def test_ovis_ocr3_vision_sm120_fp8_attn_cuda_graph_replay():
         assert cos_sim > 0.999, f"slice [{offset}:{end}]: cosine={cos_sim}, max_diff={max_diff}"
         assert max_diff < 0.12, f"slice [{offset}:{end}]: max_diff={max_diff}"
         offset = end
+
+
+@pytest.mark.parametrize("quantized", [False, True])
+def test_ovis_ocr3_model_weights_batched_flushes_cuda(tmp_path, monkeypatch, quantized):
+    """Exercise real on-disk DirectWeightLoader flush batching for OvisOCR3."""
+    import json
+    from safetensors.torch import save_file
+
+    from hyperflare_recipes.components.weights import DirectWeightLoader
+    from ignition.preparation.checkpoint import inspect_indexed_checkpoint
+
+    device = torch.device("cuda", 0)
+    torch.cuda.set_device(device)
+
+    dims = {
+        "NUM_LAYERS": 2,
+        "NUM_GDN_LAYERS": 1,
+        "NUM_FULL_LAYERS": 1,
+        "LAYER_TYPES": ("linear_attention", "full_attention"),
+        "HIDDEN": 128,
+        "INTERMEDIATE": 256,
+        "VOCABULARY": 128,
+        "Q_HEADS": 2,
+        "HEAD_DIM": 64,
+        "Q_DIM": 128,
+        "KV_DIM": 128,
+        "QGKV_DIM": 512,
+        "GDN_V_HEADS": 4,
+        "GDN_HEAD_DIM": 32,
+        "GDN_V_DIM": 128,
+        "GDN_CONV_DIM": 384,
+        "GDN_CONV_KERNEL": 4,
+        "GDN_QKVZ_DIM": 512,
+        "GDN_BA_DIM": 8,
+        "VISION_DEPTH": 2,
+        "VISION_HIDDEN": 128,
+        "VISION_INTERMEDIATE": 256,
+        "VISION_MERGER_DIM": 512,
+        "VISION_POS_EMBEDS": 16,
+        "VISION_IN_CHANNELS": 3,
+        "VISION_TEMPORAL_PATCH_SIZE": 2,
+        "VISION_PATCH_SIZE": 2,
+    }
+    for name, val in dims.items():
+        monkeypatch.setattr(ovis_weights, name, val)
+
+    shapes = ovis_weights.expected_checkpoint_shapes(vision=True)
+    gen = torch.Generator().manual_seed(5101 if not quantized else 5102)
+    tensors = {
+        k: (torch.randn(shape, generator=gen, dtype=torch.float32) * 0.2).to(torch.bfloat16)
+        for k, shape in shapes.items()
+    }
+    ckpt = tmp_path / f"ovis_ckpt_{int(quantized)}"
+    ckpt.mkdir()
+    shard_name = "model-00001-of-00001.safetensors"
+    save_file(tensors, str(ckpt / shard_name))
+    (ckpt / "model.safetensors.index.json").write_text(
+        json.dumps({"metadata": {}, "weight_map": {k: shard_name for k in sorted(tensors)}})
+    )
+    manifest = inspect_indexed_checkpoint(ckpt)
+
+    flush_counts: list[int] = []
+
+    class _CountingDirectWeightLoader(DirectWeightLoader):
+        def __enter__(self):
+            super().__enter__()
+            self._counted_flushes = 0
+            orig_flush = self._session.flush
+
+            def _wrapped_flush():
+                self._counted_flushes += 1
+                return orig_flush()
+
+            self._session.flush = _wrapped_flush
+            return self
+
+        def __exit__(self, *exc):
+            flush_counts.append(self._counted_flushes)
+            return super().__exit__(*exc)
+
+    monkeypatch.setattr(ovis_weights, "DirectWeightLoader", _CountingDirectWeightLoader)
+
+    cfg = ovis_config.OvisOCR3Config(
+        text={},
+        vision={"depth": dims["VISION_DEPTH"]},
+        online_mxfp8=quantized,
+        mxfp8_vision=quantized,
+        mxfp8_head=quantized,
+    )
+
+    loaded = ovis_weights.ModelWeights.load(manifest, cfg, device, vision=True)
+    torch.cuda.synchronize(device)
+
+    assert flush_counts == [1 + dims["NUM_LAYERS"], 1 + dims["VISION_DEPTH"] if quantized else 1]
+    assert torch.equal(loaded.embedding.cpu(), tensors[f"{ovis_config.TEXT_PREFIX}.embed_tokens.weight"])
+    assert torch.equal(loaded.norm.cpu(), tensors[f"{ovis_config.TEXT_PREFIX}.norm.weight"])
+    if quantized:
+        ref_head = quantize_bf16_linear_as_mxfp8(loaded.embedding)
+        assert torch.equal(loaded.head.weight.values, ref_head.weight.values)
+        assert torch.equal(mxfp8.dense_scale_storage(loaded.head.weight.scale_mma), mxfp8.dense_scale_storage(ref_head.weight.scale_mma))
+    else:
+        assert loaded.head is loaded.embedding
+
+    gdn_layer, full_layer = loaded.layers
+    p0 = f"{ovis_config.TEXT_PREFIX}.layers.0"
+    assert torch.equal(gdn_layer.input_norm.cpu(), tensors[f"{p0}.input_layernorm.weight"])
+    assert torch.equal(gdn_layer.post_attention_norm.cpu(), tensors[f"{p0}.post_attention_layernorm.weight"])
+    assert torch.equal(
+        gdn_layer.in_proj_ba.cpu(),
+        torch.cat((tensors[f"{p0}.linear_attn.in_proj_b.weight"], tensors[f"{p0}.linear_attn.in_proj_a.weight"]), dim=0),
+    )
+    assert torch.equal(gdn_layer.conv1d_weight.cpu(), tensors[f"{p0}.linear_attn.conv1d.weight"].squeeze(1))
+    assert torch.equal(gdn_layer.a_log.cpu(), tensors[f"{p0}.linear_attn.A_log"].float())
+    assert torch.equal(gdn_layer.dt_bias.cpu(), tensors[f"{p0}.linear_attn.dt_bias"].float())
+    assert torch.equal(gdn_layer.gdn_norm.cpu(), tensors[f"{p0}.linear_attn.norm.weight"])
+    exp_qkvz = torch.cat(
+        (tensors[f"{p0}.linear_attn.in_proj_qkv.weight"], tensors[f"{p0}.linear_attn.in_proj_z.weight"]),
+        dim=0,
+    )
+    exp_gu0 = torch.cat((tensors[f"{p0}.mlp.gate_proj.weight"], tensors[f"{p0}.mlp.up_proj.weight"]), dim=0)
+    if quantized:
+        ref_qkvz = quantize_mxfp8_rows_torch(exp_qkvz.to(device), retain_scale_rows=True)
+        assert torch.equal(gdn_layer.in_proj_qkvz.weight.values, ref_qkvz.values)
+        assert torch.equal(mxfp8.dense_scale_storage(gdn_layer.in_proj_qkvz.weight.scale_mma), mxfp8.dense_scale_storage(ref_qkvz.scale_mma))
+        ref_out = quantize_mxfp8_rows_torch(tensors[f"{p0}.linear_attn.out_proj.weight"].to(device), retain_scale_rows=True)
+        assert torch.equal(gdn_layer.out_proj.weight.values, ref_out.values)
+        assert torch.equal(mxfp8.dense_scale_storage(gdn_layer.out_proj.weight.scale_mma), mxfp8.dense_scale_storage(ref_out.scale_mma))
+        ref_gu0 = quantize_mxfp8_rows_torch(exp_gu0.to(device), retain_scale_rows=True)
+        assert torch.equal(gdn_layer.mlp.gate_up.weight.values, ref_gu0.values)
+        assert torch.equal(mxfp8.dense_scale_storage(gdn_layer.mlp.gate_up.weight.scale_mma), mxfp8.dense_scale_storage(ref_gu0.scale_mma))
+        ref_d0 = quantize_mxfp8_rows_torch(tensors[f"{p0}.mlp.down_proj.weight"].to(device), retain_scale_rows=True)
+        assert torch.equal(gdn_layer.mlp.down.weight.values, ref_d0.values)
+        assert torch.equal(mxfp8.dense_scale_storage(gdn_layer.mlp.down.weight.scale_mma), mxfp8.dense_scale_storage(ref_d0.scale_mma))
+    else:
+        assert torch.equal(gdn_layer.in_proj_qkvz.cpu(), exp_qkvz)
+        assert torch.equal(gdn_layer.out_proj.cpu(), tensors[f"{p0}.linear_attn.out_proj.weight"])
+        assert torch.equal(gdn_layer.mlp.gate_up.cpu(), exp_gu0)
+        assert torch.equal(gdn_layer.mlp.down.cpu(), tensors[f"{p0}.mlp.down_proj.weight"])
+
+    p1 = f"{ovis_config.TEXT_PREFIX}.layers.1"
+    q_part, gate_part = (
+        tensors[f"{p1}.self_attn.q_proj.weight"]
+        .view(dims["Q_HEADS"], 2, dims["HEAD_DIM"], dims["HIDDEN"])
+        .unbind(1)
+    )
+    exp_qgkv = torch.cat(
+        (
+            q_part.reshape(dims["Q_DIM"], dims["HIDDEN"]),
+            gate_part.reshape(dims["Q_DIM"], dims["HIDDEN"]),
+            tensors[f"{p1}.self_attn.k_proj.weight"],
+            tensors[f"{p1}.self_attn.v_proj.weight"],
+        ),
+        dim=0,
+    )
+    exp_gu1 = torch.cat((tensors[f"{p1}.mlp.gate_proj.weight"], tensors[f"{p1}.mlp.up_proj.weight"]), dim=0)
+    assert torch.equal(full_layer.input_norm.cpu(), tensors[f"{p1}.input_layernorm.weight"])
+    assert torch.equal(full_layer.post_attention_norm.cpu(), tensors[f"{p1}.post_attention_layernorm.weight"])
+    assert torch.equal(full_layer.q_norm.cpu(), tensors[f"{p1}.self_attn.q_norm.weight"])
+    assert torch.equal(full_layer.k_norm.cpu(), tensors[f"{p1}.self_attn.k_norm.weight"])
+    if quantized:
+        ref_qgkv = quantize_mxfp8_rows_torch(exp_qgkv.to(device), retain_scale_rows=True)
+        assert torch.equal(full_layer.qgkv_proj.weight.values, ref_qgkv.values)
+        assert torch.equal(mxfp8.dense_scale_storage(full_layer.qgkv_proj.weight.scale_mma), mxfp8.dense_scale_storage(ref_qgkv.scale_mma))
+        ref_o1 = quantize_mxfp8_rows_torch(tensors[f"{p1}.self_attn.o_proj.weight"].to(device), retain_scale_rows=True)
+        assert torch.equal(full_layer.o_proj.weight.values, ref_o1.values)
+        assert torch.equal(mxfp8.dense_scale_storage(full_layer.o_proj.weight.scale_mma), mxfp8.dense_scale_storage(ref_o1.scale_mma))
+        ref_gu1 = quantize_mxfp8_rows_torch(exp_gu1.to(device), retain_scale_rows=True)
+        assert torch.equal(full_layer.mlp.gate_up.weight.values, ref_gu1.values)
+        assert torch.equal(mxfp8.dense_scale_storage(full_layer.mlp.gate_up.weight.scale_mma), mxfp8.dense_scale_storage(ref_gu1.scale_mma))
+        ref_d1 = quantize_mxfp8_rows_torch(tensors[f"{p1}.mlp.down_proj.weight"].to(device), retain_scale_rows=True)
+        assert torch.equal(full_layer.mlp.down.weight.values, ref_d1.values)
+        assert torch.equal(mxfp8.dense_scale_storage(full_layer.mlp.down.weight.scale_mma), mxfp8.dense_scale_storage(ref_d1.scale_mma))
+    else:
+        assert torch.equal(full_layer.qgkv_proj.cpu(), exp_qgkv)
+        assert torch.equal(full_layer.o_proj.cpu(), tensors[f"{p1}.self_attn.o_proj.weight"])
+        assert torch.equal(full_layer.mlp.gate_up.cpu(), exp_gu1)
+        assert torch.equal(full_layer.mlp.down.cpu(), tensors[f"{p1}.mlp.down_proj.weight"])
+
+    vp = ovis_config.VISION_PREFIX
+    vw = loaded.vision
+    assert vw is not None
+    assert vw.patch_weight.is_contiguous()
+    assert torch.equal(vw.patch_weight.cpu(), tensors[f"{vp}.patch_embed.proj.weight"].flatten(1).contiguous())
+    assert torch.equal(vw.patch_bias.cpu(), tensors[f"{vp}.patch_embed.proj.bias"])
+    assert torch.equal(vw.pos_embed.cpu(), tensors[f"{vp}.pos_embed.weight"])
+    assert torch.equal(vw.merger_norm_weight.cpu(), tensors[f"{vp}.merger.norm.weight"])
+    assert torch.equal(vw.merger_norm_bias.cpu(), tensors[f"{vp}.merger.norm.bias"])
+    assert torch.equal(vw.merger_fc1_weight.cpu(), tensors[f"{vp}.merger.linear_fc1.weight"])
+    assert torch.equal(vw.merger_fc1_bias.cpu(), tensors[f"{vp}.merger.linear_fc1.bias"])
+    assert torch.equal(vw.merger_fc2_weight.cpu(), tensors[f"{vp}.merger.linear_fc2.weight"])
+    assert torch.equal(vw.merger_fc2_bias.cpu(), tensors[f"{vp}.merger.linear_fc2.bias"])
+    for b, blk in enumerate(vw.blocks):
+        bp = f"{vp}.blocks.{b}"
+        assert torch.equal(blk.norm1_weight.cpu(), tensors[f"{bp}.norm1.weight"])
+        assert torch.equal(blk.norm1_bias.cpu(), tensors[f"{bp}.norm1.bias"])
+        assert torch.equal(blk.qkv_bias.cpu(), tensors[f"{bp}.attn.qkv.bias"])
+        assert torch.equal(blk.proj_bias.cpu(), tensors[f"{bp}.attn.proj.bias"])
+        assert torch.equal(blk.norm2_weight.cpu(), tensors[f"{bp}.norm2.weight"])
+        assert torch.equal(blk.norm2_bias.cpu(), tensors[f"{bp}.norm2.bias"])
+        assert torch.equal(blk.fc1_bias.cpu(), tensors[f"{bp}.mlp.linear_fc1.bias"])
+        assert torch.equal(blk.fc2_bias.cpu(), tensors[f"{bp}.mlp.linear_fc2.bias"])
+        if quantized:
+            ref_qkv = quantize_bf16_linear_as_mxfp8(tensors[f"{bp}.attn.qkv.weight"].to(device))
+            assert torch.equal(blk.qkv_weight.weight.values, ref_qkv.weight.values)
+            assert torch.equal(mxfp8.dense_scale_storage(blk.qkv_weight.weight.scale_mma), mxfp8.dense_scale_storage(ref_qkv.weight.scale_mma))
+            ref_proj = quantize_bf16_linear_as_mxfp8(tensors[f"{bp}.attn.proj.weight"].to(device))
+            assert torch.equal(blk.proj_weight.weight.values, ref_proj.weight.values)
+            assert torch.equal(mxfp8.dense_scale_storage(blk.proj_weight.weight.scale_mma), mxfp8.dense_scale_storage(ref_proj.weight.scale_mma))
+            ref_fc1 = quantize_bf16_linear_as_mxfp8(tensors[f"{bp}.mlp.linear_fc1.weight"].to(device))
+            assert torch.equal(blk.fc1_weight.weight.values, ref_fc1.weight.values)
+            assert torch.equal(mxfp8.dense_scale_storage(blk.fc1_weight.weight.scale_mma), mxfp8.dense_scale_storage(ref_fc1.weight.scale_mma))
+            ref_fc2 = quantize_bf16_linear_as_mxfp8(tensors[f"{bp}.mlp.linear_fc2.weight"].to(device))
+            assert torch.equal(blk.fc2_weight.weight.values, ref_fc2.weight.values)
+            assert torch.equal(mxfp8.dense_scale_storage(blk.fc2_weight.weight.scale_mma), mxfp8.dense_scale_storage(ref_fc2.weight.scale_mma))
+        else:
+            assert torch.equal(blk.qkv_weight.cpu(), tensors[f"{bp}.attn.qkv.weight"])
+            assert torch.equal(blk.proj_weight.cpu(), tensors[f"{bp}.attn.proj.weight"])
+            assert torch.equal(blk.fc1_weight.cpu(), tensors[f"{bp}.mlp.linear_fc1.weight"])
+            assert torch.equal(blk.fc2_weight.cpu(), tensors[f"{bp}.mlp.linear_fc2.weight"])

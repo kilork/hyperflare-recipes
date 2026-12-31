@@ -217,28 +217,28 @@ def test_mixed_prefill_defaults_off_and_bounded_catalog_policy() -> None:
     # Concurrency=1 cannot form mixed batches (requires batch >= 2).
     assert normalized.mixed_prefill.shapes(1, 4096, RECIPE.parameters.speculation) == ()
 
-    # Default C=8, chunk=4096, widths=(1, 2, 4), mtp_only=True: bounded P <= 1024, anchor=1024 -> T=1052.
+    # Default C=8, chunk=4096, widths=(1, 2, 3, 4), mtp_only=True: bounded P <= 1024, anchor=1024 -> T=1052.
     shapes_default = normalized.mixed_prefill.shapes(8, 4096, RECIPE.parameters.speculation)
     assert len(shapes_default) == len(set(shapes_default))
-    assert len(shapes_default) == 20  # default SpeculationParameters has mtp_only=True
+    assert len(shapes_default) == 24  # default SpeculationParameters has mtp_only=True
     assert all(en for en, _, _, _ in shapes_default)
     assert all(b >= 2 and p <= _MAX_MIXED_PREFILL_CAPACITY for _, b, _, p in shapes_default)
     assert max(mixed_token_capacity(b, w, p) for _, b, w, p in shapes_default) == 1052
     assert {(b, w, p) for en, b, w, p in shapes_default if en and w > 1} == {
-        (b, w, 1024) for b in (2, 4, 6, 8) for w in (2, 4)
+        (b, w, 1024) for b in (2, 4, 6, 8) for w in (2, 3, 4)
     }
 
-    # With mtp_only=False (--include-no-mtp): 20 MTP (enabled=True) + 12 plain (enabled=False) = 32.
+    # With mtp_only=False (--include-no-mtp): 24 MTP (enabled=True) + 12 plain (enabled=False) = 36.
     spec_both = replace(RECIPE.parameters.speculation, mtp_only=False)
     shapes_both = normalized.mixed_prefill.shapes(8, 4096, spec_both)
     assert len(shapes_both) == len(set(shapes_both))
-    assert len(shapes_both) == 32
+    assert len(shapes_both) == 36
     assert all(w == 1 for en, _, w, _ in shapes_both if not en)
 
     # chunk=2048 -> anchor=512 (T=540 at C=8, W=4), while W=1 covers P in (256, 512, 1024) (max T=1031).
     shapes_2048 = normalized.mixed_prefill.shapes(8, 2048, spec_both)
     assert {(b, w, p) for en, b, w, p in shapes_2048 if en and w > 1} == {
-        (b, w, 512) for b in (2, 4, 6, 8) for w in (2, 4)
+        (b, w, 512) for b in (2, 4, 6, 8) for w in (2, 3, 4)
     }
     assert max(mixed_token_capacity(b, w, p) for _, b, w, p in shapes_2048 if w > 1) == 540
     assert max(mixed_token_capacity(b, w, p) for _, b, w, p in shapes_2048) == 1031
@@ -1136,15 +1136,17 @@ def test_populate_mixed_metadata_dcp_interleaved_shards_cpu(width: int, scenario
         assert mqa.local_positions is not None
         assert int(mixed_meta.gdp.num_tokens.item()) == expected_total_live
 
-        # Verify every live token's interleaved slot, local cache length, local position, and page table.
+        # Verify every live token's grouped-superpage slot (GROUP=16), local cache length, local position, and page table.
+        group_tokens = 16
         t = 0
         for r in range(live_rows):
             s = slot_perm[r]
             for within in range(row_lengths[r]):
                 gpos = row_consumed[r] + within
-                expected_local_len = (gpos + 1) // world + (1 if ((gpos + 1) % world) > rank else 0)
-                if gpos % world == rank:
-                    local_idx = gpos // world
+                expected_local_len = sum(1 for p in range(gpos + 1) if (p // group_tokens) % world == rank)
+                grp = gpos // group_tokens
+                if grp % world == rank:
+                    local_idx = (grp // world) * group_tokens + (gpos % group_tokens)
                     pcol = local_idx // PAGE_TOKENS
                     phys = int(inputs.page_tables[s, pcol].item())
                     expected_slot = phys * PAGE_TOKENS + (local_idx % PAGE_TOKENS)

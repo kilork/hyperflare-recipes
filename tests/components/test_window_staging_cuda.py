@@ -1,6 +1,11 @@
 """Prepared circular staging preserves mutable metadata and exact FP8 output bytes."""
 
 import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
 from types import SimpleNamespace
 
 import pytest
@@ -650,3 +655,134 @@ def test_window_staging_nonzero_first_position_parity(zero_pad):
                 assert torch.equal(fv[row_idx, :live].view(torch.uint8), ref_v[row_idx, :live].view(torch.uint8))
             assert bool((out_k[row_idx, live:].view(torch.uint8) == 0x5A).all())
             assert bool((out_v[row_idx, live:].view(torch.uint8) == 0x5A).all())
+
+
+@pytest.mark.parametrize('history_dtype', [torch.bfloat16, torch.float8_e4m3fn])
+@pytest.mark.parametrize(
+    'heads,dim,batch,window,capacity',
+    [
+        (4, 128, 1, 2048, 2176),
+        (4, 128, 4, 2048, 2176),
+        (8, 128, 2, 2048, 2176),
+        # capacity=65 exercises the BLOCK_P=32 tile tail guard on the third tile.
+        (3, 128, 1, 64, 65),
+    ],
+)
+def test_compiled_mutable_staging_bf16_lossless(history_dtype, heads, dim, batch, window, capacity):
+    torch.manual_seed(941)
+    device = torch.device("cuda:0")
+    backing = torch.randn((batch + 1, 2, window, heads, dim), device=device).to(history_dtype)
+    history = backing[:, 0], backing[:, 1]
+    values = tuple(torch.randn((batch * 8, heads, dim), device=device).bfloat16() * 100.0 for _ in range(2))
+    # Include magnitudes beyond FP8 E4M3 range (448) to verify lossless BF16 preservation.
+    special = torch.tensor([float('nan'), float('inf'), -float('inf'), -0., 0., 1.0625, 1024., -2048.],
+                           device=device).bfloat16()
+    for t in values:
+        t[0].flatten()[:8].copy_(special)
+    if history_dtype == torch.bfloat16:
+        for h in history:
+            h[0, 0].flatten()[:8].copy_(special)
+    output_storage = torch.full((2, batch, capacity, heads, dim + 4), 17., device=device, dtype=torch.bfloat16)
+    outputs = output_storage[0, ..., :dim], output_storage[1, ..., :dim]
+    padding = output_storage[..., dim:].view(torch.uint16).clone()
+    m = SimpleNamespace(starts=torch.zeros(batch, device=device, dtype=torch.int64),
+        state_rows=torch.arange(batch, device=device, dtype=torch.int64),
+        query_start_loc=torch.arange(batch + 1, device=device, dtype=torch.int32) * 8,
+        lengths=torch.full((batch,), 8, device=device, dtype=torch.int32))
+    counts = m.lengths.clone()
+    live = torch.ones_like(m.lengths)
+    references = tuple(torch.empty_like(t) for t in outputs)
+    with RecordedPreparationSession(device=device, checkpoint="paired-window-staging-bf16",
+            workload_schema="paired-window-staging-bf16", numerical_policy="exact", compile_workers=1) as session:
+        operation = PreparedWindowStaging(*history, *values, *outputs, m, counts=counts,
+            first_position=0, session=session, name="staging_bf16")
+        session.tune()
+
+        def forward():
+            m.lengths.copy_(live * 8)
+            operation()
+
+        compiled = compile_forward(forward)
+        compiled()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            compiled()
+        for mode in range(5):
+            m.starts.fill_((0, 1, 2047, 2048, 4096)[mode])
+            m.state_rows.copy_(torch.arange(batch - 1, -1, -1, device=live.device) - (batch + 1 if mode == 4 else 0))
+            live.copy_(torch.tensor([int(mode != 0 and not (mode == 3 and r % 2)) for r in range(batch)], device=live.device))
+            counts.fill_((0, 8, 3, 7, 8)[mode])
+            graph.replay()
+            torch.cuda.synchronize()
+            for h, v, out, ref in zip(history, values, outputs, references):
+                stage_windows(h, v, ref, m, counts=counts)
+                torch.testing.assert_close(out.view(torch.uint16), ref.view(torch.uint16), rtol=0, atol=0)
+            torch.testing.assert_close(output_storage[..., dim:].view(torch.uint16), padding, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize(
+    ("hist_dtype", "out_dtype"),
+    [("float8_e4m3fn", "float8_e4m3fn"), ("bfloat16", "bfloat16")],
+)
+@pytest.mark.parametrize("zero_pad", [False, True], ids=["no_zero_pad", "zero_pad"])
+def test_window_staging_evict_first_sass_and_zero_stack(tmp_path, hist_dtype, out_dtype, zero_pad):
+    """Verify _window_stage_kernel emits LDG.EF, write-back live STG, zero-pad STG.EF, and STACK:0."""
+    cuobjdump = shutil.which("cuobjdump")
+    if cuobjdump is None:
+        for base in (os.environ.get("CUDA_HOME"), os.environ.get("CUDA_PATH"), "/usr/local/cuda"):
+            if base:
+                candidate = os.path.join(base, "bin", "cuobjdump")
+                if os.path.exists(candidate):
+                    cuobjdump = candidate
+                    break
+    if cuobjdump is None:
+        pytest.skip("cuobjdump not available")
+
+    cache_dir = tmp_path / f"triton_ws_{hist_dtype}_{out_dtype}_{zero_pad}"
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    dev_idx = torch.cuda.current_device()
+    repo_root = Path(__file__).resolve().parents[2]
+    script = f"""
+from types import SimpleNamespace
+import torch
+from hyperflare_recipes.components.window_staging import PreparedWindowStaging
+device = torch.device("cuda", {dev_idx})
+torch.cuda.set_device(device)
+batch, window, capacity, heads, dim, cand = 4, 1024, 1088, 8, 256, 8
+hdt = torch.{hist_dtype}
+odt = torch.{out_dtype}
+hk = torch.zeros((batch + 1, window, heads, dim), dtype=hdt, device=device)
+hv = torch.zeros_like(hk)
+key = torch.zeros((batch * cand, heads, dim), dtype=torch.bfloat16, device=device)
+val = torch.zeros_like(key)
+ok = torch.zeros((batch * (capacity // 64), 64, heads, dim), dtype=odt, device=device)
+ov = torch.zeros_like(ok)
+m = SimpleNamespace(
+    starts=torch.full((batch,), window + 17, dtype=torch.int64, device=device),
+    state_rows=torch.arange(1, batch + 1, dtype=torch.int64, device=device),
+    query_start_loc=torch.arange(batch + 1, dtype=torch.int32, device=device) * cand,
+    lengths=torch.full((batch,), cand, dtype=torch.int32, device=device),
+)
+op = PreparedWindowStaging(hk, hv, key, val, ok, ov, m, zero_pad={zero_pad!r}, session=None, name="sass_audit")
+op()
+torch.cuda.synchronize(device)
+"""
+    env = dict(os.environ)
+    env["TRITON_CACHE_DIR"] = str(cache_dir)
+    env["PYTHONPATH"] = f"{repo_root}:{env.get('PYTHONPATH', '')}".rstrip(":")
+    subprocess.run([sys.executable, "-c", script], cwd=str(tmp_path), env=env, check=True)
+
+    cubins = sorted(cache_dir.rglob("*.cubin"))
+    assert len(cubins) == 1, f"expected 1 compiled cubin, got {len(cubins)}"
+    res = subprocess.check_output([cuobjdump, "--dump-resource-usage", str(cubins[0])], text=True)
+    assert "STACK:0" in res, f"unexpected stack spill in _window_stage_kernel:\n{res}"
+    sass = subprocess.check_output([cuobjdump, "--dump-sass", str(cubins[0])], text=True)
+    ldg_ef = len(re.findall(r"\bLDG\.E(?:\.[A-Z0-9]+)*\.EF\b", sass))
+    stg_ef = len(re.findall(r"\bSTG\.E(?:\.[A-Z0-9]+)*\.EF\b", sass))
+    stg_all = len(re.findall(r"\bSTG\.E\b|\bSTG\.E\.[A-Z0-9.]+\b", sass))
+    assert ldg_ef > 0, "expected LDG.E*.EF in SASS"
+    assert stg_all > stg_ef, "expected unhinted write-back STG instructions for live OK/OV outputs"
+    if zero_pad:
+        assert stg_ef > 0, "expected STG.E*.EF for dead zero-pad tail when zero_pad=True"
+    else:
+        assert stg_ef == 0, f"expected 0 STG.E*.EF when zero_pad=False, got {stg_ef}"

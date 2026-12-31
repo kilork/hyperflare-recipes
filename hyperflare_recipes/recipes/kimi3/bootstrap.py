@@ -34,6 +34,7 @@ from hyperflare_recipes.components.grammar_delivery import attach_recipe_grammar
 from hyperflare_recipes.components.paged_generation import PreparedGeneration
 from hyperflare_recipes.components.paged_maintenance import PreparedMaintenance
 from hyperflare_recipes.components.paged_resume import PreparedResume
+from hyperflare_recipes.components.steering import STEERING_BUFFER
 from ignition.components.sampling import AdmissionBuffers, DeviceRequestState
 from ignition.components.state_transfer import StateCommands
 from ignition.preparation.collectives import CollectivePreparation
@@ -206,6 +207,10 @@ class PreparationConfig(BasePreparationConfig):
     def vision(self) -> bool:
         return self.parameters.vision is not None and not self.parameters.vision.language_model_only
 
+    @property
+    def bpe_shadow_guard(self):
+        return self.parameters.bpe_shadow_guard
+
     def __post_init__(self):
         if not isinstance(self.parameters, Kimi3Parameters):
             raise TypeError("Kimi PreparationConfig requires Kimi3Parameters")
@@ -354,7 +359,8 @@ def _register_speculative_graphs(speculation, shapes, inputs, register):
             # Preserve the complete local GEMM. Only this prefix enters the fused sampler.
             round_forwards = replace(round_forwards, draft=partial(round_forwards.draft, gather_rows=packed - 1))
         operation = PreparedParallelDraftRound(speculation, batch, width, name, target_token_capacity=packed,
-                                              forwards=round_forwards)
+                                              forwards=round_forwards,
+                                              bpe_shadow_guard=speculation.weights.bpe_shadow_guard)
         operation.prepare()
         register(name, operation, "speculative", batch, width, (*inputs.buffers(), "sampling_grammar_mask"),
                  enabled=True, packed_tokens=packed)
@@ -425,10 +431,13 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
     )
     replicate_routers = bool(tiered.enabled and tiered.config is not None and tiered.config.predictor_mode != "none")
     draft_checkpoint = Path(config.draft_checkpoint).resolve() if config.drafting else None
+    steering_sidecar = getattr(config.parameters, "steering_sidecar", None)
+    expected_steering_sha256 = getattr(config.parameters, "expected_steering_sha256", None)
+    has_steering = steering_sidecar is not None
     with core_storage.transient():
         peers = None if group is None or core_storage.peer_storage is None else (group, core_storage.peer_storage)
         weights = ModelWeights.load(manifest, device, shard=shard, progress=progress, online_mxfp8=config.online_mxfp8, online_mxfp8_scope=config.online_mxfp8_scope,
-                                    draft_checkpoint=draft_checkpoint, peers=peers,
+                                    draft_checkpoint=draft_checkpoint, peers=peers, group=group,
                                     vision=config.vision,
                                     draft_head_quantization=config.draft_head_quantization,
                                     draft_body_quantization=config.draft_body_quantization,
@@ -438,7 +447,10 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
                                     expert_scale_compression=config.expert_scale_compression,
                                     offload_packer=tiered.packer,
                                     share_expert_slabs=tiered.shares_resident_slabs,
-                                    replicate_routers=replicate_routers)
+                                    replicate_routers=replicate_routers,
+                                    bpe_shadow_guard=config.bpe_shadow_guard,
+                                    steering_sidecar=steering_sidecar)
+        weights.verify_steering(expected_steering_sha256)
         del manifest
         release_unused()
     if tiered.enabled:
@@ -474,7 +486,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
             backed_slots=min(capture_state_rows, config.tuning_state_rows))
         vocabulary = weights.config.vocabulary
         requests = DeviceRequestState.allocate(device, vocab_size=vocabulary, capacity=slots)
-        inputs = BatchInputs.allocate(max_tokens, blocks, device, capacity=slots)
+        inputs = BatchInputs.allocate(max_tokens, blocks, device, capacity=slots, steering=has_steering)
         admission = AdmissionBuffers.allocate(device, vocab_size=vocabulary, capacity=slots)
         commands = StateCommands.allocate(device, capacity=slots)
         frame = torch.zeros(1, dtype=torch.int32, device=device)
@@ -621,11 +633,15 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
             offload_enabled=tiered.enabled,
             shares_resident_slabs=tiered.shares_resident_slabs,
         )
+        steering_fields = {"steering_sidecar_sha256": weights.steering.sha256.hex()} if has_steering else {}
         tuning_identity = target_tuning_identity(weights.config, headers, shard.world_size,
             online_mxfp8_scope=config.online_mxfp8_scope, context_parallel_size=config.context_parallel_size,
-            expert_scale_compression=tuning_scale_compression)
+            expert_scale_compression=tuning_scale_compression, extra_fields=steering_fields)
         forward_namespace = dict(tiered.identity_fields())
+        forward_namespace.update(steering_fields)
         forward_namespace.update(_draft_forward_fields(weights.config, drafting))
+        if weights.bpe_shadow_guard is not None and weights.bpe_shadow_guard.enabled:
+            forward_namespace["bpe_shadow_guard"] = weights.bpe_shadow_guard.identity_descriptor()
         identity = target_tuning_identity(weights.config, headers, shard.world_size,
             online_mxfp8_scope=config.online_mxfp8_scope, context_parallel_size=config.context_parallel_size,
             expert_scale_compression=tuning_scale_compression,
@@ -770,7 +786,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
                         rows = 1 if mode == "prefill" else capacity
                         for graph_kind, sample in prefill_variants(kind, capacity, terminal_capacities):
                             name = f"{graph_kind}{capacity}" + (suffix if mode == "prefill" else "")
-                            m = metadata[name] = Metadata.allocate(capacity, rows, blocks, device)
+                            m = metadata[name] = Metadata.allocate(capacity, rows, blocks, device, steering=has_steering)
                             scratch = (prefill_storage if mode == "prefill" else decode_storage).rows(capacity, rows)
                             decoder = PreparedDecoder(mode_weights, scratch, m, pool, mode=mode,
                                 scoring=scoring if graph_kind == "scored_prefill" else None,
@@ -786,7 +802,8 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
                                 coordinator=coordinator, session=session, name=name + ".generation", workspace=arena,
                                 context_factory=(None if speculation is None or not enabled
                                                  else speculation.forwards.context),
-                                sample=sample, absorb_context=enabled)
+                                sample=sample, absorb_context=enabled,
+                                bpe_shadow_guard=mode_weights.bpe_shadow_guard)
                             add(name, forward, graph_kind, rows, capacity if mode == "prefill" else 1,
                                 (*forward_inputs, *(vision_prefill.buffers() if mode == "prefill" and patches else ())),
                                 enabled=enabled)
@@ -806,6 +823,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
                                                     feature_range=shard.partition(HIDDEN))
                 add(name, forward, "vision", 1, capacity, (*vision_inputs.buffers(), "vision_feature_slot"))
             row_inputs = ("request_state_rows", "row_slot_ids", "row_generations", "live_rows")
+            resume_inputs = (*row_inputs, *((STEERING_BUFFER,) if has_steering else ()), "sampling_grammar_mask")
             for enabled in modes:
                 mode_weights = weights if enabled else replace(weights, draft=None)
                 suffix = "-no-mtp" if drafting and not enabled else ""
@@ -814,8 +832,9 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
                         name = f"resume{capacity}" + suffix
                         forward = PreparedResume(mode_weights, requests, pool, inputs, completion, frame, sequence,
                             rows=capacity, runtime=collective, vocabulary_runtime=vocabulary_collective,
-                            coordinator=coordinator, session=session, name=name, activation_mode="auto")
-                        add(name, forward, "resume", capacity, 1, (*row_inputs, "sampling_grammar_mask"), enabled=enabled)
+                            coordinator=coordinator, session=session, name=name, activation_mode="auto",
+                            bpe_shadow_guard=mode_weights.bpe_shadow_guard)
+                        add(name, forward, "resume", capacity, 1, resume_inputs, enabled=enabled)
                     for mode in (("init",) if config.benchmark_selection is not None else ("init", "restore", "snapshot")):
                         name = f"{mode}{capacity}" + suffix
                         forward = PreparedMaintenance(mode, requests, pool, commands, inputs, completion, frame, sequence,
@@ -932,7 +951,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
         model_contract=prepare_contract(signatures, buffers, pool, image_slots=config.image_concurrency,
                                         vocabulary=vocabulary, page_tokens=config.page_tokens,
                                         draft_lag=0 if drafting else None, vision=bool(patches),
-                                        replicated=context is None))
+                                        replicated=context is None, steering=has_steering))
     free, total = torch.cuda.mem_get_info(device)
     offloaded_bytes = (
         0
@@ -960,8 +979,12 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
     aliases = (("weights.draft.embedding", "weights.embedding"),) if (
         drafting and getattr(weights.draft, "embedding", None) is weights.embedding) else ()
     state = None if config.benchmark_selection is None else _benchmark_state(buffers, pool, requests, speculation)
-    return PreparedModel(rebuild_weights=declare_weights(weights,
-        components=('embedding', 'norm', 'head', 'output_res_score', 'vision', 'draft'), aliases=aliases),
+    weight_components = ("embedding", "norm", "head", "output_res_score", "vision", "draft")
+    if weights.bpe_shadow_guard is not None:
+        weight_components = (*weight_components, "bpe_shadow_guard")
+    if weights.steering is not None:
+        weight_components = (*weight_components, "steering")
+    return PreparedModel(rebuild_weights=declare_weights(weights, components=weight_components, aliases=aliases),
         device=config.devices[rank], graphs=graphs, buffers=buffers, signatures=signatures,
         max_active=config.max_active, grammar_delivery=grammar_delivery, session=session, server_config=server_config, memory_report=memory,
         **tiered_export,

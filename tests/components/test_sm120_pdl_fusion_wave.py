@@ -527,7 +527,12 @@ def test_prepared_rope_kv_moe_combine_mhc_declarations(monkeypatch) -> None:
     )
     assert moe_cn.plan.component_id == "moe.combine_norm"
     assert moe_cn.plan._device == torch.device("cuda", 0)
-    assert len(tuple(moe_cn.plan.contract.iterate(moe_cn.plan.contract.configure(moe_cn.plan.query, device=None)))) == 1
+    moe_candidates = tuple(
+        moe_cn.plan.contract.iterate(moe_cn.plan.contract.configure(moe_cn.plan.query, device=None))
+    )
+    assert len(moe_candidates) == 4
+    assert {cfg.num_warps for _, cfg in moe_candidates} == {4, 8, 16, 32}
+    assert all(cfg.use_pdl is True for _, cfg in moe_candidates)
     moe_req = next(req for req in session.requests if req.name == "moe_combine_norm")
     seen_moe_indices = []
     seen_arange_devices = []

@@ -14,8 +14,17 @@
     replicated front-end/adapter plus 3.05 GiB / world_size TP-sharded 30-layer
     tower); 6.07 GiB draft weights; declared TP1/TP2 with tiered MoE offload or
     on SM103, TP4, or TP8).
-  Both variants share a 1,048,576-token context, 64-token logical pages on TP1
-  (`128` on TP2 / `256` on TP4 / `512` on TP8 with DCP), and
+  - `nemochonk-flash-pruned-mxfp4` / `mistral5-flash-pruned-mxfp4` ->
+    `TTGAI/NemoChonk-Flash-422B-A24B-MXFP4-MXFP8-1xB300@ad015955` (195.5 GiB
+    stored; dead-neuron width-pruned `ml5_mxfp4_pruned_v1` routed experts and
+    pre-quantized `FP8_E4M3` + `qscale_weight` linears across GDP, routed
+    latent, shared experts, dense FFNs, Sparse MQA, and `mtp_linear`; declared
+    resident TP4 on non-SM103 and TP1/TP2/TP4 on SM103, with TP8 excluded by
+    128-aligned GDP `wo` columns and tiered MoE offload rejected pending
+    heterogeneous per-layer expert widths).
+  All three variants share a 1,048,576-token context, 64-token logical pages on TP1
+  (`128` on TP2 / `256` on TP4 / `256` on TP8 at default `DCP=4`, or `128` with
+  `--dcp-size 2`), and
   `SamplingDefaults(temperature=1.0, top_p=1.0, top_k=-1, min_p=0.005)`
   verified from their model cards. Default preparation targets concurrency 8
   (max 16), 4,096-token prefill chunks, 4 image slots, and 3 causal MTP drafts
@@ -51,7 +60,14 @@
     with RMSNorm, 1 shared BF16 expert, normalized sigmoid routing with
     logit-space load-balancing bias) and 4 blocks carry dense BF16 squared-ReLU
     FFNs (`hidden_dim=22528`, tanh-clamped at 16.0). Attention, shared-expert,
-    MTP, and vision-adapter linears are BF16 (no `quantization` section).
+    MTP, and vision-adapter linears are BF16 on the unpruned Flash checkpoint
+    (no `quantization` section); the width-pruned `nemochonk-flash-pruned-mxfp4`
+    variant ships pre-quantized `FP8_E4M3` + FP32 UE8M0 `qscale_weight` linears
+    across GDP (`wq`/`wk`/`wv`/`wo_gate`/`wo`), routed latent projections
+    (`routed_expert_down_proj`/`routed_expert_up_proj`), shared experts
+    (`shared_experts.w1`/`w2`), dense FFNs (`ffn.ffn.w1`/`w2`), Sparse MQA
+    (`wq`/`wk`/`wv`/`wo`), and `mtp_linear`, while keeping `w_decay`, `w_beta`,
+    `gate`, `indexer`, embeddings, `output`, and vision weights BF16.
   A 3-stream static-logit wide residual connects sublayers. Target Sparse MQA KV
   caches use FP8 E4M3 with block-128 scales and planar FP8 DSA index keys.
   Output logits accumulate in FP32 (`unemb_logits_in_fp32=true`). Passing
@@ -78,13 +94,35 @@
   128-aligned), keeping `w_decay_beta`, `conv1d`, `A_log`, `dt_bias`, and
   `o_norm` in native BF16/FP32, using the same 29-token `auto` A16/quantized
   cutoff and fusing `PreparedGatedRMSNorm` into MXFP8 `wo` without storing BF16
-  gated intermediates when fused MXFP8 activations are active.
+  gated intermediates when fused MXFP8 activations are active. Passing
+  `--dense-quantization mxfp8` dynamically quantizes checkpoint-BF16 non-GDP
+  dense projections (dense FFNs, shared experts, MoE latent down/up, Sparse MQA
+  `qkv_proj`/`wo`, DSA `wq_b`, and MTP dense linears) to packed MXFP8 at load
+  time when per-rank matrix dimensions are 128-aligned (TP1/TP2/TP4/TP8 on
+  Flash and TP1/TP2/TP4 on Nano), preserving existing checkpoint `.qscale_weight`
+  scales (on Nano only `routed_expert_down_proj` and `routed_expert_up_proj`
+  lack `.qscale_weight`), keeping router `gate`, `dsa.wk_weights_proj`, norms,
+  and embeddings in native BF16/FP32, and enabling the fused
+  wide-residual/LayerNorm/`clamped_relu2` MXFP8 paths on Flash. Hardware
+  execution of `--dense-quantization mxfp8` is implemented but unqualified
+  (tracked in [`docs/TODO.txt`](../TODO.txt)).
 - **Stream overlap and collectives:** By default (`stream_overlap=true`),
   multi-rank (`TP > 1`) Shortcut MoE blocks launch routed experts on a
-  dedicated side stream concurrently with the paired mixer and shared-expert TP
-  all-reduces, reserving collective SMs (and at least `max(4, sm_count // 4)`
-  SMs during decode/verify) and registering each concurrent collective/expert
-  pair with the shared MoE workspace. On `TP1`, prefill and tiny-batch
+  dedicated side stream concurrently with the paired mixer (and, on overlapped
+  `prefill` and `mixed` passes, with the separate `shared_all_reduce`),
+  reserving collective SMs (and at least `max(4, sm_count // 4)` SMs during
+  decode/verify) and registering each concurrent collective/expert pair with
+  the shared MoE workspace. On `TP > 1` `decode`, `verify`, and serial
+  (`--no-stream-overlap`) passes whose fused payload (`tokens * (d_lat + dim) * 2`)
+  fits collective runtime capacity and whose `d_lat` and `dim` are multiples of
+  8, `LatentMoEScratch` packs local routed latent and shared-expert outputs
+  into adjacent contiguous slices of one BF16 buffer and `PreparedLatentMoE`
+  reduces both in a single `PreparedAllReduce` after joining the routed side
+  stream (omitting `shared_all_reduce` from concurrent workspace registration).
+  Overlapped `prefill` and `mixed` passes (`stream_overlap=true`) keep
+  `shared_all_reduce` separate so large shared-output reductions continue
+  overlapping with the concurrent routed side stream. On `TP1`, prefill and
+  tiny-batch
   speculative verify (`batch * width < 16`) serialize routed experts on the
   main stream (avoiding CTA/L2 contention and a prefill-sized MoE workspace),
   while decode and larger verify batches (`batch * width >= 16`) retain
@@ -100,7 +138,38 @@
   chunks use the right-sized one-shot PCIe all-reduce channel; on multi-host
   RoCE topologies (declared, unqualified), the shared RoCE runtime likewise
   widens `pipe_tokens` to cover vision rows (`bootstrap.py`) when vision is
-  enabled.
+  enabled. On single-host SM120/SM121 TP topologies with DMA all-reduce and
+  K-sharded MoE `routed_expert_up_proj`, single-sequence chunked prefill
+  (`shared_page_table=true`, one active sequence, `tokens >= 2 * DMA_PREFILL_TOKENS`,
+  multiple of 256, non-offloaded, without `--mtp-overlay` donor indices) uses
+  two-half causal microbatch ping-pong (`_DualMicrobatchPrefill`) overlapping
+  DMA all-reduces on a high-priority `"mistral5-prefill-dma"` side stream with
+  compute on the other half. On SM120 (`sm_120`), decode, speculative verify,
+  and MTP decode lanes additionally dispatch eligible blocks through fused
+  non-cooperative `b12x.decode` persistent megakernels
+  (`PreparedMistral5GdpWoAr`, `PreparedMistral5RoutedLocal`, and
+  `PreparedMistral5Finish`), which preserve `ScratchArena` SM-reservation and
+  `register_parallel` contracts on overlapped side streams and declare active-SM
+  portability floors via `require_min_compute_sms`.
+- **Compact-Sparse C2 routed experts (`--moe-w2-compact {auto,e4m1,e3m1}`):**
+  On resident SM120/SM121 exports (rejected on SM103 and with `--enable-offload`
+  or `--offload-extents-dir`), `--moe-w2-compact` repacks MXFP4 routed experts
+  at load time into static-dead-pruned jagged W1 (MXFP4 + inline CSF scales)
+  paired with K-major compact `W2_T` for dynamic ReLU2 sparse decode and
+  prefill, superseding `--expert-scale-compression csf`:
+  - `e4m1`: 6-bit bit-exact `W2_T` storage (preserves all MXFP4 weight values
+    losslessly; increases net weight VRAM on dense layers with low dead-column
+    ratios).
+  - `e3m1`: **lossy 5-bit** `W2_T` storage (truncates mantissa precision to save
+    weight VRAM and HBM bandwidth).
+  - `auto`: selects bit-exact `e4m1` on layers with at least 10% statically dead
+    W2 columns (13 of 36 backbone MoE layers on `nemochonk-flash`, 15.77% mean
+    dead) and **lossy 5-bit** `e3m1` on denser layers (including all 29 MoE
+    layers on `nemochonk-nano`, 2.09% mean dead).
+  Compact-Sparse C2 planning, validation, and SM-reservation contracts are
+  CPU-tested; Nano-95B KL-divergence parity is measured, while Flash-422B
+  KL-divergence parity and isolated SM120/SM121 third-party serving
+  qualification remain open.
 - **Vision:** Tensor-parallel-sharded 30-layer Pixtral vision encoder (`hidden_size=2048`,
   `intermediate_size=6144`, 16 heads, 14x14 patches, 2D interleaved rotary
   embeddings, 1540x1540 maximum side) followed by a 2x2 patch merger and
@@ -113,14 +182,22 @@
   cache (1-token shifted draft page table), supporting opt-in recurrent drafting
   up to `max_draft_tokens=7` while keeping `draft_tokens=3` /
   `token_capacity=64` as the default. Speculative verification shapes share one
-  offset-zero `DecoderScratch` allocation (`verify_scratch_for`), and
-  post-verify GDP state commit/rollback overlaps with MTP absorption on a
-  low-priority `"mistral5-spec-state"` side stream. Prepared speculative graphs
+  offset-zero `DecoderScratch` allocation (`verify_scratch_for`) and one
+  max-batch `h0`-only short-conv snapshot buffer (`ConvSpeculativeState` with
+  `tail_only=True`). On the low-priority `"mistral5-spec-state"` side stream,
+  pre-verify short-conv history snapshotting overlaps with MTP draft rollout
+  (joining before target verification), and post-verify GDP state
+  commit/rollback overlaps with MTP absorption. Prepared speculative graphs
   match each batch capacity with a dedicated MTP decode lane and vocabulary
   all-gather, and match each prefill chunk and speculative verification token
   count with a cache-write absorption lane sharing offset-zero slices of the
   prefill cache-write scratch; TP all-reduces and vocabulary all-gathers write
   directly into disjoint destination buffers without post-collective copies. On
+  `TP > 1` topologies where `d_lat` and `dim` are multiples of 8 and every MTP
+  decode capacity fits collective runtime capacity, MTP decode lanes pack local
+  routed latent and shared-expert outputs into one fused `(rows, d_lat + dim)`
+  all-reduce via `_MTPCollectives` (widening the one-shot collective runtime
+  when needed). On
   tensor-parallel topologies, speculative MTP draft proposals, target
   verification (with `min_p`/`top_k`/`top_p` filtering and grammar masking),
   and raw logprobs operate directly on rank-local FP32 vocabulary shards via
@@ -154,15 +231,24 @@
   live-verified on single-GPU SM120 TP1 (`nemochonk-nano`) and verified at
   Layer-2 SM120 CUDA on both TP1 and TP2 (`vocabulary_parallel`, DCP `world=2`,
   and `stream_overlap`); TP > 1 live `flare run` serving remains unverified.
-- **Decode Context Parallelism (DCP):** On TP2/TP4 (`--no-context-parallel` to
-  disable), Sparse MQA and MTP shard KV and DSA index caches across ranks
-  (logical `page_tokens = 64 * world_size`). Candidate merging exchanges
-  4-byte float32 scores only (2× lower collective volume than 8-byte keys) with
-  a device gate skipping cross-rank merge when `max(pos) < topk` (`2048`). For
-  multi-slice prefill (`tokens > 256`) on single-host TP with
-  `stream_overlap=true`, Sparse MQA double-buffers slices across a high-priority
-  `"mistral5-dcp-comm"` side stream to overlap candidate/query all-gather and
-  LSE reduce-scatter with local selected attention.
+- **Decode Context Parallelism (DCP):** On TP2/TP4/TP8 (`--no-context-parallel` to
+  disable; `--dcp-size {2,4}` to select subgroup degree, with TP8 defaulting to
+  `DCP=4`), Sparse MQA and MTP shard KV and DSA index caches across `dcp_deg`
+  ranks in 16-token contiguous groups (`GROUP_TOKENS=16`, logical
+  `page_tokens = 64 * dcp_deg`). On multi-host topologies, intra-host subgroups
+  (for example 2x4G TP8 at `DCP=4`) use local PCIe DCP channels, whereas
+  cross-host subgroups construct a dedicated `dcp_deg`-rank RoCE collective.
+  For single-host single-sequence chunked prefill with FP8 backbone KV
+  (`fp8_kv_cache=true`), `PreparedMistral5DCPRecon` reconstructs the active
+  superpage window via SM-P2P `PCIeDCPKVReconstruct` into linear scratch so
+  `fp8_prefill_fused` and `_DualMicrobatchPrefill` run without per-slice head
+  exchange; BF16 backbone KV (`fp8_kv_cache=false`), decode, verify, packed/mixed
+  prefill, and MTP use gated score-only candidate all-gather (rank-major
+  `PCIeSmP2PAllGather` on single-host PCIe when `gate=` is supported, or
+  row-major transport) with a device gate skipping cross-rank merge when
+  `max(pos) < topk` (`2048`), exact 1-read 4-pass 8-bit MSB radix top-k merge
+  for `WORLD in (2, 4)` (and rank-local binary search for `WORLD == 8`), and
+  double-buffered `"mistral5-dcp-comm"` slice overlap for multi-slice prefill.
 - **Frontend and tokenizer:** `hyperflare_recipes/recipes/mistral5/tokenizer.py`
   converts the checkpoint's Tekken v15 vocabulary (`tekken.json`, 262,144
   tokens) offline into a standard `tokenizers` JSON asset.
@@ -192,10 +278,11 @@
   routing prefill reductions through the SM `AllReduce` channel.
 - **Flags (`Mistral5Parameters`):** `--native-dense-activations`,
   `--packed-prefill`, `--no-stream-overlap`, `--no-context-parallel`,
-  `--mixed-prefill`,
+  `--dcp-size {2,4}`, `--mixed-prefill`,
   `--draft-head-quantization {nvfp4,mxfp8}`, `--gdp-quantization {mxfp8}`,
-  `--lm-head-quantization {bf12}`,
+  `--dense-quantization {mxfp8}`, `--lm-head-quantization {bf12}`,
   `--expert-scale-compression {native,csf}` (SM120/SM121 resident exports only; rejected with `--enable-offload` / `--offload-extents-dir`),
+  `--moe-w2-compact {auto,e4m1,e3m1}` (SM120/SM121 resident exports only; rejected with `--enable-offload` / `--offload-extents-dir`; supersedes `--expert-scale-compression csf`),
   `--mtp-overlay PATH`, `--mtp-local-window W` (see
   [LocalSpark MTP](#localspark-mtp)), `--enable-offload`, `--offload-only`,
   `--offload-extents-dir`, `--offload-max-concurrency`,
@@ -221,7 +308,11 @@
   `flare run` `--mixed-prefill` serving, Nano TP4, Nano TP2 offload, Flash TP8,
   cross-node RoCE TP, and
   SM103/SM121 resident and offload execution are declared but unqualified
-  (tracked in [`docs/TODO.txt`](../TODO.txt)).
+  (tracked in [`docs/TODO.txt`](../TODO.txt)). Unified multi-TP export
+  (`--tp N1,N2,...`) annotates Mistral 5 text, MTP, and Pixtral vision weight
+  partitions for cross-deployment deduplication; isolated `origin/main` unified
+  export and SM120/SM103/TP4 live serving qualification remain pending (tracked
+  in [`docs/TODO.txt`](../TODO.txt)).
 
 ## LocalSpark MTP
 

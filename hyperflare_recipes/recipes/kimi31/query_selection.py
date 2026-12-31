@@ -105,9 +105,11 @@ class PreparedQuerySelection:
         self.lengths = self.local_selected = self.gathered = self.selected = self.pages = self.send = None
         self.indexers = {count: (value[0], None, None) for count, value in self.indexers.items()}
 
-    def __call__(self, query, weights, metadata):
+    def stage_history(self, metadata):
         end = (metadata.starts + metadata.lengths) * (metadata.lengths > 0)
-        history = self.history(metadata.page_table[0], end)
+        return self.history(metadata.page_table[0], end)
+
+    def run_local(self, query, weights, metadata, history):
         pages = torch.empty((1, self.page_columns), dtype=torch.int32, device=query.device)
         global_index_pages(metadata.page_table[0], self.columns, pages,
                            world=self.shards.world, cache_pages=self.cache_pages)
@@ -125,6 +127,14 @@ class PreparedQuerySelection:
             selected = indexer(local_query[begin:end], local_weights[begin:end],
                 pages.expand(end - begin, -1), lengths[begin:end], cache=history)
             local_selected[begin:end].copy_(selected)
+        return local_selected
+
+    def gather_selected(self, local_selected, history, *, dependencies=()):
         gathered = self.gather(local_selected.view(torch.bfloat16).view(self.local_rows, TOPK * 2),
-                              dependencies=(history, self.history.completed))
+                              dependencies=(history, self.history.completed, *dependencies))
         return gathered.view(torch.int32).view(self.local_rows * self.shards.world, TOPK)[:self.rows]
+
+    def __call__(self, query, weights, metadata):
+        history = self.stage_history(metadata)
+        local_selected = self.run_local(query, weights, metadata, history)
+        return self.gather_selected(local_selected, history)

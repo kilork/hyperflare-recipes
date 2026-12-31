@@ -2249,6 +2249,103 @@ def test_uncoalesced_start_qb_and_woa_honor_caller_output_buffers(monkeypatch):
     with pytest.raises(RuntimeError, match="produced no handoff"):
         _verify_wg_handoff_destination([], out_qb, None)
 
+    # Case 8: Odd-byte-aligned destinations fail closed in _slice_dst_for_op and cleanly fall back in direct gather.
+    odd_raw = torch.empty(9, dtype=torch.uint8)[1:]
+    with pytest.raises(ValueError, match="2-byte aligned"):
+        _slice_dst_for_op(SimpleNamespace(dst_shape=(4,)), odd_raw)
+    even_raw = torch.empty(10, dtype=torch.uint8)[2:]
+    sliced_even = _slice_dst_for_op(SimpleNamespace(dst_shape=(4,)), even_raw)
+    assert sliced_even.shape == (4,) and sliced_even.dtype == torch.bfloat16
+
+    qb_v_odd = (
+        torch.full((out_qb[0].numel() + 1,), 0xFF, dtype=torch.uint8)[1:]
+        .view(torch.float8_e4m3fn)
+        .view(out_qb[0].shape)
+    )
+    qb_s_odd = torch.full((out_qb[1].numel() + 1,), 0xFF, dtype=torch.uint8)[1:].view(
+        out_qb[1].shape
+    )
+    assert not gatherer._can_direct_gather_qb((qb_v_odd, out_qb[1]))
+    assert not gatherer._can_direct_gather_qb((out_qb[0], qb_s_odd))
+    p_qb_odd = gatherer.start_qb(
+        0, [dep], channel_token=tok, out_qb=(qb_v_odd, qb_s_odd)
+    )
+    assert p_qb_odd.qb_vals_out is None
+    assert p_qb_odd.copy_out_qb == (qb_v_odd, qb_s_odd)
+    qb_odd = gatherer.finish_qb(p_qb_odd, [dep])
+    assert qb_odd.weight.values is qb_v_odd
+    assert torch.equal(qb_v_odd.view(torch.uint8), ref["qb_vals"])
+    assert torch.equal(qb_odd.weight.scale_mma.view(torch.uint8), ref["qb_sc"])
+
+    woa_v_odd = (
+        torch.full((out_woa[0].numel() + 1,), 0xFF, dtype=torch.uint8)[1:]
+        .view(torch.float8_e4m3fn)
+        .view(out_woa[0].shape)
+    )
+    woa_s_odd = torch.full((out_woa[1].numel() + 1,), 0xFF, dtype=torch.uint8)[1:].view(
+        out_woa[1].shape
+    )
+    assert not gatherer._can_direct_gather_woa((woa_v_odd, out_woa[1]))
+    assert not gatherer._can_direct_gather_woa((out_woa[0], woa_s_odd))
+    p_woa_odd = gatherer.start_wo_a(
+        0, [dep], channel_token=tok, out_woa=(woa_v_odd, woa_s_odd)
+    )
+    assert p_woa_odd.woa_vals_bufs != ()
+    gatherer.wait_wo_a(p_woa_odd, [dep])
+    wo_a_odd = gatherer.assemble_wo_a_from_pending(p_woa_odd)
+    assert torch.equal(wo_a_odd.values.view(torch.uint8), ref["woa_vals"])
+    assert torch.equal(wo_a_odd.scale_mma.view(torch.uint8), ref["woa_sc"])
+
+    # Compiled fullgraph direct-gather path also handles odd-offset runtime destinations cleanly.
+    qb_v_odd_c = (
+        torch.full((out_qb[0].numel() + 1,), 0xFF, dtype=torch.uint8)[1:]
+        .view(torch.float8_e4m3fn)
+        .view(out_qb[0].shape)
+    )
+    qb_s_odd_c = torch.full((out_qb[1].numel() + 1,), 0xFF, dtype=torch.uint8)[1:].view(
+        out_qb[1].shape
+    )
+    woa_v_odd_c = (
+        torch.full((out_woa[0].numel() + 1,), 0xFF, dtype=torch.uint8)[1:]
+        .view(torch.float8_e4m3fn)
+        .view(out_woa[0].shape)
+    )
+    woa_s_odd_c = torch.full((out_woa[1].numel() + 1,), 0xFF, dtype=torch.uint8)[1:].view(
+        out_woa[1].shape
+    )
+    q_tr_odd, w_tr_odd = c_direct(
+        dep, tok, qb_v_odd_c, qb_s_odd_c, woa_v_odd_c, woa_s_odd_c
+    )
+    assert q_tr_odd is qb_v_odd_c
+    assert torch.equal(qb_v_odd_c.view(torch.uint8), ref["qb_vals"])
+    assert torch.equal(qb_s_odd_c.permute(3, 4, 1, 5, 2, 0), ref["qb_sc"])
+    assert torch.equal(w_tr_odd.view(torch.uint8), ref["woa_vals"])
+    assert torch.equal(woa_s_odd_c.permute(3, 4, 1, 5, 2, 0), ref["woa_sc"])
+
+    # FakeTensor and FunctionalTensor alignment checks avoid data_ptr() and respect storage_offset
+    # (including unbacked symbolic sizes on CPU-only PyTorch).
+    from torch._subclasses.functional_tensor import (
+        FunctionalTensor,
+        FunctionalTensorMode,
+    )
+    from torch.fx.experimental.symbolic_shapes import ShapeEnv
+
+    shape_env = ShapeEnv()
+    with FakeTensorMode(shape_env=shape_env):
+        fake_base = torch.empty(10, dtype=torch.uint8, device="cpu")
+        assert weight_gather._is_byte_aligned(fake_base[2:], 2)
+        assert not weight_gather._is_byte_aligned(fake_base[1:], 2)
+        assert not weight_gather._is_byte_aligned(fake_base[2:], 4)
+        assert weight_gather._is_byte_aligned(fake_base[4:], 4)
+        sym_n = shape_env.create_unbacked_symint()
+        fake_sym = torch.empty((sym_n,), dtype=torch.uint8, device="cpu")
+        assert weight_gather._is_byte_aligned(fake_sym, 2)
+        with FunctionalTensorMode():
+            func_even = FunctionalTensor.to_functional(fake_base[2:])
+            func_odd = FunctionalTensor.to_functional(fake_base[1:])
+            assert weight_gather._is_byte_aligned(func_even, 2)
+            assert not weight_gather._is_byte_aligned(func_odd, 2)
+
 
 @pytest.mark.skipif(
     os.environ.get("FLARE_RUN_CUDA_TESTS") != "1" or not torch.cuda.is_available(),
@@ -2767,3 +2864,131 @@ def test_uncoalesced_weight_gather_real_dma_tp_cuda(world_size: int, tmp_path):
         nprocs=world_size,
         join=True,
     )
+
+
+@pytest.mark.parametrize(
+    "kernel_name",
+    [
+        "_compact_wob_last_rank_kernel",
+        "_fused_unpack_wob_kernel",
+        "_fused_unpack_woa_kernel",
+        "_fused_unpack_qb_kernel",
+    ],
+)
+def test_weight_gather_non_views3_sm120_ptx_evict_first_and_v4(kernel_name: str):
+    """Offline SM120 PTX check: non-views3 weight-gather unpackers stream loads with 128-bit evict_first and write-back stores."""
+    if os.environ.get("TRITON_INTERPRET") == "1":
+        pytest.skip("offline PTX compilation is unavailable under TRITON_INTERPRET=1")
+
+    import triton.compiler
+    from triton.backends.compiler import GPUTarget
+    from triton.compiler import ASTSource
+
+    if kernel_name == "_compact_wob_last_rank_kernel":
+        fn = weight_gather._compact_wob_last_rank_kernel
+        signature = {"SRC": "*i32", "DST": "*i32"}
+        constexprs = {
+            "HIDDEN": 5120,
+            "LOCAL_COLS_I32": 768,
+            "LAST_COLS_I32": 512,
+            "M_TILES": 40,
+            "LOCAL_KTILES": 24,
+            "LAST_KTILES": 16,
+            "FULL_VALS_I32": 3932160,
+            "LAST_VALS_I32": 2621440,
+            "BLOCK_I32": 512,
+        }
+    elif kernel_name == "_fused_unpack_wob_kernel":
+        fn = weight_gather._fused_unpack_wob_kernel
+        signature = {"SRC_VALS": "*i32", "SRC_SC": "*i32", "DST_VALS": "*i32", "DST_SC": "*i32"}
+        constexprs = {
+            "WORLD": 3,
+            "HIDDEN": 5120,
+            "LOCAL_COLS_I32": 768,
+            "LAST_COLS_I32": 512,
+            "FULL_COLS_I32": 2048,
+            "M_TILES": 40,
+            "LOCAL_KTILES": 24,
+            "LAST_KTILES": 16,
+            "FULL_KTILES": 64,
+            "RANK_VALS_STRIDE_I32": 4055040,
+            "RANK_SC_STRIDE_I32": 4055040,
+            "SC_LAST_DELTA_I32": -1310720,
+            "BLOCK_I32": 256,
+        }
+    elif kernel_name == "_fused_unpack_woa_kernel":
+        fn = weight_gather._fused_unpack_woa_kernel
+        signature = {
+            "W1_VALS": "*i32",
+            "W1_SC": "*i32",
+            "W2_VALS": "*i32",
+            "W2_SC": "*i32",
+            "DST_VALS": "*i32",
+            "DST_SC": "*i32",
+        }
+        constexprs = {
+            "WORLD": 3,
+            "O_GROUPS": 8,
+            "LOCAL_GROUPS": 3,
+            "W1_GROUPS": 2,
+            "O_RANK": 1024,
+            "GROUP_WIDTH_I32": 1024,
+            "M_TILES": 8,
+            "K_TILES": 32,
+            "W1_VALS_STRIDE_I32": 2162688,
+            "W1_SC_STRIDE_I32": 2162688,
+            "W2_VALS_STRIDE_I32": 1081344,
+            "W2_SC_STRIDE_I32": 1081344,
+            "W1_SC_LAST_DELTA_I32": 0,
+            "W2_SC_LAST_DELTA_I32": 0,
+            "ROWS_PER_CTA": 16,
+            "BLOCK_I32": 512,
+        }
+    elif kernel_name == "_fused_unpack_qb_kernel":
+        fn = weight_gather._fused_unpack_qb_kernel
+        signature = {"SRC_PACKED": "*i32", "DST_VALS": "*i32", "DST_SC": "*i32"}
+        constexprs = {
+            "WORLD": 3,
+            "FULL_Q_ROWS": 32768,
+            "LOCAL_Q_ROWS": 11008,
+            "Q_K_I32": 320,
+            "FULL_Q_MTILES": 256,
+            "LOCAL_Q_MTILES": 86,
+            "Q_KTILES": 10,
+            "VALS_I32_PER_RANK": 3522560,
+            "LAST_VALS_I32": 3440640,
+            "RANK_STRIDE_I32": 3632640,
+            "ROWS_PER_CTA": 32,
+            "BLOCK_I32": 512,
+        }
+    else:
+        raise AssertionError(kernel_name)
+
+    compiled = triton.compiler.compile(
+        ASTSource(
+            fn=fn,
+            signature=signature,
+            constexprs=constexprs,
+            attrs={(i,): [["tt.divisibility", 16]] for i in range(len(signature))},
+        ),
+        target=GPUTarget("cuda", 120, 32),
+        options={"num_warps": 4},
+    )
+    assert compiled.metadata.shared == 0
+
+    ptx = compiled.asm["ptx"]
+    assert "L2::evict_first" in ptx
+
+    evict_loads = [line for line in ptx.splitlines() if "ld.global" in line and "evict_first" in line]
+    normal_loads = [line for line in ptx.splitlines() if "ld.global" in line and "evict_first" not in line]
+    v4_loads = [line for line in evict_loads if ".v4.b32" in line or ".b128" in line]
+    evict_stores = [line for line in ptx.splitlines() if "st.global" in line and "evict_first" in line]
+    normal_stores = [line for line in ptx.splitlines() if "st.global" in line and "evict_first" not in line]
+    v4_stores = [line for line in normal_stores if ".v4.b32" in line or ".b128" in line]
+
+    assert len(evict_loads) > 0, f"{kernel_name}: expected evict_first ld.global ops"
+    assert len(normal_loads) == 0, f"{kernel_name}: expected all source loads to stream with evict_first, got {len(normal_loads)}"
+    assert len(evict_stores) == 0, f"{kernel_name}: expected live DST stores to stay write-back, got {len(evict_stores)} evict_first stores"
+    if constexprs["BLOCK_I32"] == 512:
+        assert len(v4_loads) > 0, f"{kernel_name}: expected 128-bit v4.b32 evict_first loads at BLOCK_I32=512"
+        assert len(v4_stores) > 0, f"{kernel_name}: expected 128-bit v4.b32 write-back stores at BLOCK_I32=512"

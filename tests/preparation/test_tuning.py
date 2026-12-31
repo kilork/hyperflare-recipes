@@ -520,6 +520,11 @@ def test_rank_reconciliation_preserves_job_bounds_and_precedes_finalizers(backen
         order.append("reconcile")
         return {requests[0].plan: {"tile": 64}}, True
 
+    def jobs(actual, *, split=True):
+        # The ranks disagree on job boundaries, so both must use split jobs.
+        assert split is True
+        return tuple((request,) for request in actual)
+
     def prepare(session, actual, *, selected_configs, autotune, **kwargs):
         assert autotune is True
         prepared.append((tuple(request.name for request in actual), selected_configs))
@@ -534,7 +539,7 @@ def test_rank_reconciliation_preserves_job_bounds_and_precedes_finalizers(backen
         reconcile_selections=reconcile, prepare=prepare)
     session = make_session(device=0, checkpoint="revision", coordinator=coordinator)
     session.declare(requests)
-    monkeypatch.setattr(session, "_jobs", lambda requests: tuple((request,) for request in requests))
+    monkeypatch.setattr(session, "_jobs", jobs)
     session.register_finalizer(lambda: order.append(tuple(request.plan.selection.config["tile"]
                                                           for request in requests)))
     session.tune()
@@ -567,7 +572,7 @@ def test_tp_ranks_shard_tuning_across_identical_gpus(backend, monkeypatch, ident
         local_ranks=1 if spans_hosts else 2, spans_hosts=spans_hosts,
         same_on_every_rank=lambda value: identical and matching_catalog and value ==
             ("NVIDIA GB10", _local_tuning_catalog((declaration("op"),))),
-        share_selections=shared.append, agree_selections=lambda selections: None,
+        share_selections=lambda cache, **_: shared.append(cache), agree_selections=lambda selections: None,
         reconcile_selections=lambda requests: ({}, False), prepare=prepare)
     session = make_session(device=0, checkpoint="revision", coordinator=coordinator, compile_workers=workers)
     session.declare((declaration("op"),))
@@ -1516,13 +1521,21 @@ def test_bootstrap_effort_scope_captures_real_contract_and_restores():
 def test_off_multihost_keeps_coordinator_warmup_without_tuning_cache(backend, monkeypatch):
     events, _ = backend
     agreed = []
+
+    def agree_on_job_split(value):
+        # The discrete GPU needs one job even when tuning is off. A shard
+        # negotiation would send a device and catalog tuple here.
+        assert value is False
+        return True
+
     coordinator = SimpleNamespace(spans_hosts=True, ranks=(0,), local_ranks=1, group=None,
         barrier=lambda *args: None,
-        same_on_every_rank=lambda *args: pytest.fail("OFF configured tuning shards"),
+        same_on_every_rank=agree_on_job_split,
         share_selections=lambda *args: pytest.fail("OFF shared tuning cache"),
         agree_selections=lambda selections: agreed.append(selections),
         prepare=lambda session, requests, **kwargs: PreparationSession.prepare(session, requests, **kwargs))
     session = make_session(device=0, checkpoint="revision", autotune_effort="off", coordinator=coordinator)
+    monkeypatch.setattr(session, "configure_tuning_shard", lambda *args: pytest.fail("OFF configured tuning shards"))
     monkeypatch.setattr(session, "_selection_cache", lambda: pytest.fail("OFF accessed tuning cache"))
     request = declaration("collective")
     request.collective = object()

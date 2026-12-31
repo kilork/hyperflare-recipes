@@ -24,7 +24,12 @@ from hyperflare_recipes.components.head_norm_rope import (
 )
 from hyperflare_recipes.components.qsa_output_gate import qsa_gate_mask
 from hyperflare_recipes.components.sm103_sparse_attention import PARTIAL_ROWS, SPLIT_ROWS, PreparedSparseAttention
-from hyperflare_recipes.components.linear import ParallelProjections, QuantizedProjection, UnquantizedProjection
+from hyperflare_recipes.components.linear import (
+    ParallelProjections,
+    QuantizedProjection,
+    UnquantizedProjection,
+    slice_linear_weight_rows as _slice_linear_weight_rows,
+)
 from hyperflare_recipes.fixtures import qsa as qsa_fixtures
 from ignition.preparation.scratch import ScratchArena, planned_scratch, prime_owners
 from ignition.preparation.tuning import declare, register_finalizer
@@ -48,73 +53,6 @@ _SPARSE_ATTENTION_MIN_ROWS = 512
 # under cache_only=True. Speculative verification absorption runs at <= 128 tokens and keeps full
 # projections so its BF16 GEMV config remains bit-identical to full MTP execution.
 _CACHE_ONLY_KV_MIN_TOKENS = 512
-
-
-def _slice_linear_weight_rows(weight, row_start: int, row_end: int):
-    """Return a zero-copy [row_start:row_end] row slice of a linear weight, or None if unsupported."""
-    if row_start < 0 or row_end <= row_start:
-        return None
-    if isinstance(weight, torch.Tensor):
-        if weight.ndim != 2 or row_end > weight.shape[0] or not weight.is_contiguous():
-            return None
-        sliced = weight[row_start:row_end]
-        if sliced.device.type == "cuda" and sliced.data_ptr() % 16:
-            return None
-        return sliced
-    from b12x.gemm import blockscaled
-    from b12x.quantization import mxfp8
-
-    if not isinstance(weight, blockscaled.MXFP8LinearWeight):
-        return None
-    packed = weight.weight
-    if (
-        packed.values_tiled is not None
-        or row_start % 128 != 0
-        or row_end % 128 != 0
-        or row_end > weight.out_features
-        or packed.values.ndim != 2
-        or packed.values.shape != (weight.out_features, weight.padded_in_features)
-        or not packed.values.is_contiguous()
-        or packed.scale_mma.device.type != "cuda"
-    ):
-        return None
-    sub_rows = row_end - row_start
-    sub_values = packed.values[row_start:row_end]
-    if sub_values.data_ptr() % 16:
-        return None
-    physical = mxfp8.dense_scale_storage(packed.scale_mma)
-    t0, t1 = row_start // 128, row_end // 128
-    if t1 > physical.shape[1]:
-        return None
-    sub_phys = physical[:, t0:t1, :, :, :, :].view(
-        1, t1 - t0, physical.shape[2], 32, 4, 4
-    )
-    sub_scale_mma = mxfp8.dense_scale_view_from_storage(
-        sub_phys, sub_rows, weight.padded_in_features
-    )
-    sub_scale_rows = None
-    if packed.scale_rows is not None:
-        if (
-            packed.scale_rows.ndim != 3
-            or packed.scale_rows.shape[0] != 1
-            or packed.scale_rows.shape[1] < row_end
-            or not packed.scale_rows.is_contiguous()
-        ):
-            return None
-        sub_scale_rows = packed.scale_rows[:, row_start:row_end, :].view(
-            1, sub_rows, packed.scale_rows.shape[2]
-        )
-    return blockscaled.MXFP8LinearWeight(
-        weight=mxfp8.MXFP8Rows(
-            values=sub_values,
-            scale_rows=sub_scale_rows,
-            scale_mma=sub_scale_mma,
-            values_tiled=None,
-        ),
-        in_features=weight.in_features,
-        padded_in_features=weight.padded_in_features,
-        out_features=sub_rows,
-    )
 
 
 @dataclass(frozen=True)
@@ -276,10 +214,13 @@ class QSAScratch:
         q_heads: int = 24,
         kv_heads: int = 2,
         hidden_size: int = 2560,
+        buffers=None,
     ) -> QSAScratch:
         if tokens <= 0:
             raise ValueError("QSA token capacity must be positive")
         def zeros(*shape, dtype=torch.bfloat16):
+            if buffers is not None:
+                return buffers.zeros(shape, dtype)
             return torch.zeros(shape, device=device, dtype=dtype)
         local_q, local_kv = q_heads // world_size, max(1, kv_heads // world_size)
         q_width, kv_width = local_q * 512, local_kv * 256
@@ -350,9 +291,14 @@ def _can_fuse_output_gate(
     )
 
 
-_SM121_UNSHARDED_SCORE_MIN_TOKENS = 1024
+_UNSHARDED_SCORE_MIN_TOKENS = 1024
 _SM121_SCORE_CHUNK_GROUPS_CAP = 65536
 _SM121_SCORE_WORKSPACE_MAX_ROWS = 4096
+# 28 GiB tolerates firmware/ECC carveout on 32 GiB RTX 5090s (and covers 48-96 GiB SM120
+# workstation GPUs) while excluding 16-24 GiB cards; 256 MiB halves 1M-context QSA tiling
+# chunks for +128.5 MiB shared prefill graph_pool vs 520 MiB on TP2/TP4 sharded QSA.
+_SM120_LARGE_VRAM_MIN_BYTES = 28 << 30
+_SM120_UNSHARDED_SCORE_WORKSPACE_BYTES = 256 << 20
 
 
 def _unsharded_score_workspace_bytes(
@@ -367,22 +313,27 @@ def _unsharded_score_workspace_bytes(
     b12x's 65,536-group per-chunk ceiling bounded at 4,096 rows (~1.008 GiB in
     the shared CUDA graph_pool across serialized prefill variants), reducing
     1M-context QSA selection from 35 chunks to 4 chunks (and <=256k context to
-    1 chunk). SM120 keeps b12x's default 128 MiB workspace.
+    1 chunk). SM120 GPUs with at least 28 GiB total memory raise the large
+    unsharded prefill cap to 256 MiB (bounded by full context size and floored
+    at 128 MiB); smaller SM120 GPUs keep b12x's default 128 MiB workspace.
     """
+    full_bytes = tokens * (context // COMPRESS_RATIO) * 4
     if sm103.is_sm103(device):
-        return max(tokens * (context // COMPRESS_RATIO) * 4, DEFAULT_SCORE_WORKSPACE_BYTES)
-    if (
-        device.type == "cuda"
-        and torch.cuda.get_device_capability(device) == (12, 1)
-        and tokens >= _SM121_UNSHARDED_SCORE_MIN_TOKENS
-    ):
-        full_bytes = tokens * (context // COMPRESS_RATIO) * 4
-        cap_bytes = (
-            min(tokens, _SM121_SCORE_WORKSPACE_MAX_ROWS)
-            * (_SM121_SCORE_CHUNK_GROUPS_CAP + GROUP_BUDGET)
-            * 4
-        )
-        return max(min(full_bytes, cap_bytes), DEFAULT_SCORE_WORKSPACE_BYTES)
+        return max(full_bytes, DEFAULT_SCORE_WORKSPACE_BYTES)
+    if device.type == "cuda" and tokens >= _UNSHARDED_SCORE_MIN_TOKENS:
+        cap = torch.cuda.get_device_capability(device)
+        if cap == (12, 1):
+            cap_bytes = (
+                min(tokens, _SM121_SCORE_WORKSPACE_MAX_ROWS)
+                * (_SM121_SCORE_CHUNK_GROUPS_CAP + GROUP_BUDGET)
+                * 4
+            )
+            return max(min(full_bytes, cap_bytes), DEFAULT_SCORE_WORKSPACE_BYTES)
+        if (
+            cap == (12, 0)
+            and torch.cuda.get_device_properties(device).total_memory >= _SM120_LARGE_VRAM_MIN_BYTES
+        ):
+            return max(min(full_bytes, _SM120_UNSHARDED_SCORE_WORKSPACE_BYTES), DEFAULT_SCORE_WORKSPACE_BYTES)
     return None
 
 

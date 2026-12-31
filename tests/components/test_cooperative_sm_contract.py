@@ -296,6 +296,7 @@ def test_kimi3_pipelined_latent_moe_reserves_sms_without_split_moe(
     monkeypatch.setattr(kimi_decoder, "PreparedMLP", _StubMLP)
     monkeypatch.setattr(kimi_decoder, "PreparedRoutedExperts", _StubExperts)
     monkeypatch.setattr(kimi_decoder, "ConcurrentReduceScatter", _StubOp)
+    monkeypatch.setattr(kimi_decoder, "ConcurrentRowToColAllToAll", _StubOp)
     monkeypatch.setattr(kimi_decoder, "ConcurrentAllReduce", _StubOp)
     monkeypatch.setattr(kimi_decoder, "ConcurrentChunkedAllReduce", _StubOp)
     monkeypatch.setattr(kimi_decoder, "PreparedReduceScatter", _StubOp)
@@ -586,6 +587,7 @@ def test_kimi3_cross_layer_register_parallel_enforces_reserve_sms(monkeypatch):
             self.output = torch.empty((16, 8), dtype=torch.bfloat16)
             self.prefill_route_gather = None
             self.concurrent_expert_rs = None
+            self.concurrent_expert_a2a = None
             self.concurrent_expert_reduce = None
             self.pipelined = True
             self.fused_reduce = None
@@ -1076,7 +1078,7 @@ def test_mistral5_overlapped_shortcut_moe_reserves_sms_and_registers_parallel(
     monkeypatch.setattr(m5_moe, "UnquantizedProjection", lambda *a, **kw: SimpleNamespace(functional=lambda **f: None))
     monkeypatch.setattr(m5_moe, "prepare_projection", fake_prepare_projection)
     monkeypatch.setattr(m5_moe, "PreparedRouter", lambda *a, **kw: SimpleNamespace(functional=lambda **f: None))
-    monkeypatch.setattr(m5_moe, "PreparedTorchRMSNorm", lambda *a, **kw: SimpleNamespace(functional=lambda **f: None))
+    monkeypatch.setattr(m5_moe, "PreparedRMSNorm", lambda *a, **kw: SimpleNamespace(functional=lambda: SimpleNamespace()))
     monkeypatch.setattr(m5_moe, "PreparedUngatedMLP", lambda *a, **kw: SimpleNamespace(functional=lambda **f: None))
     monkeypatch.setattr(
         m5_moe,
@@ -1170,6 +1172,8 @@ def test_mistral5_overlapped_shortcut_moe_reserves_sms_and_registers_parallel(
         (True, "decode", "cpu", 188, 0, 0),
         (True, "decode", "cuda", 188, 0, 47),
         (True, "decode", "cuda", 48, 0, 12),
+        (True, "decode", "cuda", 44, 0, 11),
+        (True, "decode", "cuda", 40, 0, 10),
         (True, "decode", "cuda", 12, 0, 4),
         (True, "decode", "cuda", 48, 16, 16),
     ],
@@ -1177,15 +1181,15 @@ def test_mistral5_overlapped_shortcut_moe_reserves_sms_and_registers_parallel(
 def test_mistral5_decoder_moe_reserve_sms_policy(
     monkeypatch, stream_overlap, mode, device_type, sm_count, collective_sms, expected,
 ):
-    from hyperflare_recipes.recipes.mistral5.decoder import _decoder_moe_reserve_sms
+    from hyperflare_recipes.recipes.mistral5 import decoder as m5_decoder
 
-    monkeypatch.setattr(
-        torch.cuda,
-        "get_device_properties",
-        lambda _dev: SimpleNamespace(multi_processor_count=sm_count),
-    )
+    def _forbid_props(_dev):
+        raise AssertionError("physical torch.cuda.get_device_properties must not supply SM count")
+
+    monkeypatch.setattr(torch.cuda, "get_device_properties", _forbid_props)
+    monkeypatch.setattr(m5_decoder, "get_active_sm_count", lambda _dev: sm_count)
     device = torch.device(device_type, 0) if device_type == "cuda" else torch.device("cpu")
-    got = _decoder_moe_reserve_sms(
+    got = m5_decoder._decoder_moe_reserve_sms(
         stream_overlap=stream_overlap,
         mode=mode,
         device=device,

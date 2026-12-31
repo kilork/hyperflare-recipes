@@ -18,12 +18,14 @@ from ignition.preparation.tuning import declare, register_finalizer
 
 
 @triton.jit
-def _write_keys(Keys, Cache, ScaleCache, Slots, stride, HADAMARD: tl.constexpr, POWER_OF_TWO_SCALE: tl.constexpr):
-    row = tl.program_id(0)
+def _write_keys(Keys, Cache, Slots, stride, HADAMARD: tl.constexpr, POWER_OF_TWO_SCALE: tl.constexpr):
+    row = tl.program_id(0).to(tl.int64)
     dim = tl.arange(0, 128)
     slot = tl.load(Slots + row)
     values = tl.load(Keys + row * 128 + dim)
-    _write_pool(Cache, ScaleCache, slot, values, dim, dim < 128, slot >= 0,
+    cache_fp8 = Cache.to(tl.pointer_type(tl.float8e4nv))
+    cache_fp32 = Cache.to(tl.pointer_type(tl.float32))
+    _write_pool(cache_fp8, cache_fp32, slot, values, dim, dim < 128, slot >= 0,
                 stride, 64, 128, 448.0, HADAMARD=HADAMARD, POWER_OF_TWO_SCALE=POWER_OF_TWO_SCALE)
 
 
@@ -34,7 +36,6 @@ def _norm_and_write_keys(
     Bias,
     NormOut,
     Cache,
-    ScaleCache,
     Slots,
     raw_stride,
     out_stride,
@@ -56,9 +57,11 @@ def _norm_and_write_keys(
     normed = (centered * tl.rsqrt(variance + eps) * w + b).to(tl.bfloat16)
     if WRITE_OUT:
         tl.store(NormOut + row * out_stride + dim, normed)
+    cache_fp8 = Cache.to(tl.pointer_type(tl.float8e4nv))
+    cache_fp32 = Cache.to(tl.pointer_type(tl.float32))
     _write_pool(
-        Cache,
-        ScaleCache,
+        cache_fp8,
+        cache_fp32,
         slot,
         normed,
         dim,
@@ -76,18 +79,21 @@ def _norm_and_write_keys(
 def norm_and_write_fp8_index_keys(raw_keys, weight, bias, eps, slots, cache, *, hadamard, power_of_two, out=None):
     """Fused FP32 LayerNorm(128) + BF16 round + FP8 index key cache write."""
     write_out = out is not None
-    norm_out = raw_keys if out is None else out
+    # Pass a dedicated 1-element dummy when NormOut is unused and pass the single uint8
+    # cache backing once so TorchInductor sees zero aliased mutated operands.
+    norm_out = torch.empty((1,), dtype=raw_keys.dtype, device=raw_keys.device) if out is None else out
+    out_stride = out.stride(0) if write_out else 0
+    cache_u8 = cache if cache.dtype == torch.uint8 else cache.view(torch.uint8)
     torch.library.wrap_triton(_norm_and_write_keys)[(raw_keys.shape[0],)](
         raw_keys,
         weight,
         bias,
         norm_out,
-        cache.view(torch.float8_e4m3fn),
-        cache.view(torch.float32),
+        cache_u8,
         slots,
         raw_keys.stride(0),
-        norm_out.stride(0),
-        cache.stride(0),
+        out_stride,
+        cache_u8.stride(0),
         float(eps),
         HADAMARD=hadamard,
         POWER_OF_TWO_SCALE=power_of_two,
@@ -104,8 +110,10 @@ def _quantize_queries_and_weights_kernel(
     scale_out,
     weights_out,
     rows,
+    w_row_stride,
     pre_scale,
     weight_norm,
+    HEADS: tl.constexpr,
     HEAD_DIM: tl.constexpr,
     FP8_MAX: tl.constexpr,
     BLOCK_R: tl.constexpr,
@@ -130,7 +138,9 @@ def _quantize_queries_and_weights_kernel(
         mask=row_mask[:, None],
     )
     tl.store(scale_out + row, scale, mask=row_mask)
-    w = tl.load(raw_weights + row, mask=row_mask, other=0.0).to(tl.float32)
+    w_tok = row // HEADS
+    w_head = row % HEADS
+    w = tl.load(raw_weights + w_tok * w_row_stride + w_head, mask=row_mask, other=0.0).to(tl.float32)
     if APPLY_PRE_SCALE:
         w = (w * pre_scale).to(tl.bfloat16).to(tl.float32)
     w = w * weight_norm
@@ -141,9 +151,10 @@ def _quantize_queries_and_weights_kernel(
 
 def write_fp8_index_keys(keys, slots, cache, *, hadamard, power_of_two):
     """Write owner-local keys independently of the cache used for query selection."""
+    cache_u8 = cache if cache.dtype == torch.uint8 else cache.view(torch.uint8)
     torch.library.wrap_triton(_write_keys)[(keys.shape[0],)](
-        keys, cache.view(torch.float8_e4m3fn), cache.view(torch.float32),
-        slots, cache.stride(0), HADAMARD=hadamard, POWER_OF_TWO_SCALE=power_of_two, num_warps=4)
+        keys, cache_u8, slots, cache_u8.stride(0),
+        HADAMARD=hadamard, POWER_OF_TWO_SCALE=power_of_two, num_warps=4)
 
 
 class PreparedFP8Indexer:
@@ -246,18 +257,21 @@ class PreparedFP8Indexer:
             quantized = torch.empty(self.query_layout, dtype=torch.float8_e4m3fn, device=query.device)
             scales = torch.empty((rows, heads), dtype=torch.float32, device=query.device)
             scaled_weights = torch.empty((rows, heads), dtype=torch.float32, device=query.device)
-            if (not self.hadamard and weights.dtype == torch.bfloat16 and weights.is_contiguous()
+            if (not self.hadamard and weights.dtype == torch.bfloat16 and weights.stride(-1) == 1
                     and query.is_contiguous() and query.dtype == torch.bfloat16):
                 total_rows = rows * heads
+                w_row_stride = heads if weights.ndim < 2 else weights.stride(0)
                 torch.library.wrap_triton(_quantize_queries_and_weights_kernel)[(triton.cdiv(total_rows, 4),)](
                     query.view(-1, 128),
-                    weights.view(-1),
+                    weights,
                     quantized.view(-1, 128),
                     scales.view(-1),
                     scaled_weights.view(-1),
                     total_rows,
+                    w_row_stride,
                     float(1.0 if raw_pre_scale is None else raw_pre_scale),
                     float(self.weight_normalization),
+                    HEADS=heads,
                     HEAD_DIM=128,
                     FP8_MAX=448.0,
                     BLOCK_R=4,

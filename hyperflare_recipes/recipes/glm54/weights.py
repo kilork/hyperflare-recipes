@@ -811,7 +811,6 @@ class Glm54WeightLoader(DirectWeightLoader):
         """Quantize per-expert BF16 weights into NVFP4 W4A16 (optionally with CSF scales)."""
         import torch
         from b12x.moe import fused_moe as moe
-        from flashinfer import fp4_quantize
         from hyperflare_recipes.components.sm103 import is_sm103
         from ignition.preparation.tensor_metadata import record_numeric_tensor
 
@@ -859,13 +858,8 @@ class Glm54WeightLoader(DirectWeightLoader):
         g13 = scale_empty((count,), dtype=torch.float32, device=self.device)
         g2 = scale_empty((count,), dtype=torch.float32, device=self.device)
 
-        up_gate = torch.zeros((2 * padded, hidden_size), dtype=torch.bfloat16, device=self.device)
-        down = torch.zeros((hidden_size, padded), dtype=torch.bfloat16, device=self.device)
-        down_stage = torch.empty((hidden_size, local), dtype=torch.bfloat16, device=self.device)
-        stream = torch.cuda.current_stream(self.device)
-        stream.synchronize()
-
-        for out_index, expert in enumerate(ids):
+        expert_sources: list[tuple[object, object, object]] = []
+        for expert in ids:
             up_src = self._sources[f"{prefix}.{expert}.up_proj.weight"]
             gate_src = self._sources[f"{prefix}.{expert}.gate_proj.weight"]
             down_src = self._sources[f"{prefix}.{expert}.down_proj.weight"]
@@ -879,30 +873,32 @@ class Glm54WeightLoader(DirectWeightLoader):
                         f"{prefix}.{expert}.{tag}.weight: expected BF16 {expected_shape}, "
                         f"got {tuple(src.shape)} {src.dtype}"
                     )
-            self._copy(up_gate[:local], up_src[first:last])
-            self._copy(up_gate[padded : padded + local], gate_src[first:last])
-            self._copy(down_stage, down_src[:, first:last])
-            self._session.flush()
-            down[:, :local].copy_(down_stage)
-            for source, values, scales, gains in ((up_gate, w13, s13, g13), (down, w2, s2, g2)):
-                amax = source.abs().amax().float()
-                if not bool(torch.isfinite(amax)):
-                    raise ValueError(f"{prefix}.{expert}: contains nonfinite BF16 weights")
-                gain = torch.where(amax > 0, (amax / (448.0 * 6.0)).clamp_min(torch.finfo(torch.float32).tiny), 1.0)
-                packed, blocks = fp4_quantize(
-                    source,
-                    gain.reciprocal().reshape(1),
-                    sf_vec_size=16,
-                    sf_use_ue8m0=False,
-                    is_sf_swizzled_layout=not sm103,
-                    nvfp4_4over6=None,
-                )
-                values[out_index].copy_(packed)
-                scales[out_index].copy_(blocks.view(torch.float8_e4m3fn))
-                gains[out_index].copy_(gain)
-            stream.synchronize()
+            expert_sources.append((up_src, gate_src, down_src))
 
-        del up_gate, down, down_stage, packed, blocks
+        def _copy_expert(b: int, expert_idx: int, up_gate, down, down_stage) -> None:
+            up_src, gate_src, down_src = expert_sources[expert_idx]
+            self._copy(up_gate[b, :local], up_src[first:last])
+            self._copy(up_gate[b, padded : padded + local], gate_src[first:last])
+            self._copy(
+                down[b] if down_stage is None else down_stage[b],
+                down_src[:, first:last],
+            )
+
+        self._stage_and_quantize_bf16_experts_as_nvfp4(
+            count=count,
+            hidden_size=hidden_size,
+            local=local,
+            padded=padded,
+            w13=w13,
+            w2=w2,
+            s13=s13,
+            s2=s2,
+            g13=g13,
+            g2=g2,
+            copy_expert=_copy_expert,
+            is_sf_swizzled_layout=not sm103,
+            nonfinite_error=lambda bad_index: f"{prefix}.{ids[bad_index]}: contains nonfinite BF16 weights",
+        )
         for tensor in (w13, w2, s13, s2, g13, g2):
             record_numeric_tensor(tensor)
 

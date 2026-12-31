@@ -71,7 +71,7 @@ def rms_norm_columns(source, weight, out, eps, begin=None):
     block = triton.next_power_of_2(width)
     torch.library.wrap_triton(_rms_norm)[(rows,)](
         source, weight, out, source if begin is None else begin, source.stride(0), out.stride(0), float(eps),
-        width, out.shape[1], begin is not None, block, num_warps=4 if block <= 2048 else 8)
+        width, out.shape[1], begin is not None, block, False, num_warps=4 if block <= 2048 else 8)
     return out
 
 

@@ -19,6 +19,7 @@ import triton
 import triton.language as tl
 from triton.language.extra.cuda import libdevice
 
+from hyperflare_recipes.components.pdl_compile import supports_triton_pdl
 from ignition.preparation.triton import launch_triton, prepare_triton
 
 
@@ -59,6 +60,38 @@ class MXFP8Activation:
             values=self.values.view(-1)[:v_n].view(v_shape),
             scale_rows=self.scale_rows.view(-1)[:r_n].view(r_shape),
             scale_mma=self.scale_mma.view(-1)[:m_n].view(m_shape),
+        )
+
+    def slice_rows(self, start: int, end: int) -> MXFP8Activation:
+        """Return a contiguous ``[start, end)`` row slice (128-row aligned for MMA scale tiles)."""
+        if (
+            type(start) is not int
+            or type(end) is not int
+            or start < 0
+            or end <= start
+            or end > int(self.values.shape[0])
+            or start % 128 != 0
+            or (end - start) % 128 != 0
+        ):
+            raise ValueError(
+                f"MXFP8Activation.slice_rows requires 128-aligned [start, end) within [0, {self.values.shape[0]}], "
+                f"got [{start}, {end})"
+            )
+        from b12x.quantization import mxfp8
+
+        count = end - start
+        hidden = int(self.values.shape[1])
+        v_shape, r_shape, m_shape = mxfp8.dense_rows_storage_shapes(count, hidden)
+        r_row = hidden // 32
+        m_tile_elems = (hidden // 128) * 512
+        r0 = start * r_row
+        r1 = end * r_row
+        m0 = (start // 128) * m_tile_elems
+        m1 = (end // 128) * m_tile_elems
+        return MXFP8Activation(
+            values=self.values[start:end].view(v_shape),
+            scale_rows=self.scale_rows.view(-1)[r0:r1].view(r_shape),
+            scale_mma=self.scale_mma.view(-1)[m0:m1].view(m_shape),
         )
 
 
@@ -148,14 +181,19 @@ def _expand_embedding_kernel(
     HIDDEN_SIZE: tl.constexpr,
     NUM_STREAMS: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
+    ENABLE_PDL: tl.constexpr = False,
 ):
     row = tl.program_id(0).to(tl.int64)
     cols = tl.arange(0, BLOCK_SIZE)
     mask = cols < HIDDEN_SIZE
+    if ENABLE_PDL:
+        tl.extra.cuda.gdc_wait()
     x = tl.load(x_ptr + row * x_row_stride + cols, mask=mask, other=0.0)
     base = out_ptr + row * out_row_stride
     for s in tl.static_range(NUM_STREAMS):
         tl.store(base + s * out_stream_stride + cols, x, mask=mask)
+    if ENABLE_PDL:
+        tl.extra.cuda.gdc_launch_dependents()
 
 
 @triton.jit
@@ -231,6 +269,7 @@ def _quantize_store_mxfp8_row(
     offs,
     HIDDEN_SIZE: tl.constexpr,
     K_TILES: tl.constexpr,
+    WRITE_SCALE_ROWS: tl.constexpr = True,
 ):
     """Quantize a ``[num_groups, 32]`` FP32 row to UE8M0/RTNE MXFP8 and store dense MMA planes."""
     amax = tl.max(tl.abs(y), axis=1)
@@ -250,7 +289,8 @@ def _quantize_store_mxfp8_row(
     )
     sf_k: tl.constexpr = HIDDEN_SIZE // 32
     e8m0_u8 = tl.where(groups < sf_k, e8m0, 127).to(tl.uint8)
-    tl.store(scale_rows_ptr + row * sf_k + groups, e8m0_u8, mask=groups < sf_k)
+    if WRITE_SCALE_ROWS:
+        tl.store(scale_rows_ptr + row * sf_k + groups, e8m0_u8, mask=groups < sf_k)
     sf_offs = (
         (row // 128) * (K_TILES * 512)
         + (groups // 4) * 512
@@ -264,7 +304,7 @@ def _quantize_store_mxfp8_row(
 @triton.jit
 def _rms_norm_and_store(
     mix,
-    weight_ptr,
+    w,
     out_ptr,
     q_ptr,
     scale_rows_ptr,
@@ -279,8 +319,8 @@ def _rms_norm_and_store(
     K_TILES: tl.constexpr,
     STORE_NORMED: tl.constexpr,
     QUANTIZE: tl.constexpr,
+    WRITE_SCALE_ROWS: tl.constexpr = True,
 ):
-    w = tl.load(weight_ptr + cols, mask=mask, other=0.0)
     # Round stream mixture to weight dtype before RMSNorm to match norm(read(streams)).
     x = mix.to(w.dtype).to(tl.float32)
     variance = libdevice.div_rn(tl.sum(x * x, axis=0), tl.full([], HIDDEN_SIZE, tl.float32))
@@ -302,6 +342,7 @@ def _rms_norm_and_store(
             offs,
             HIDDEN_SIZE,
             K_TILES,
+            WRITE_SCALE_ROWS,
         )
 
 
@@ -348,17 +389,46 @@ def _wide_write_read_rms_norm_kernel(
     QUANTIZE2: tl.constexpr,
     WRITE: tl.constexpr,
     EXTRA_UPDATE: tl.constexpr,
+    WRITE_SCALE_ROWS: tl.constexpr = True,
+    ENABLE_PDL: tl.constexpr = False,
+    STORE_STREAMS: tl.constexpr = True,
 ):
     row = tl.program_id(0).to(tl.int64)
     if row >= num_tokens:
+        if ENABLE_PDL:
+            tl.extra.cuda.gdc_wait()
         if QUANTIZE1:
             _store_padded_mxfp8_row(scale_mma1_ptr, row, K_TILES, BLOCK_SIZE // 32)
         if QUANTIZE2:
             _store_padded_mxfp8_row(scale_mma2_ptr, row, K_TILES, BLOCK_SIZE // 32)
+        if ENABLE_PDL:
+            tl.extra.cuda.gdc_launch_dependents()
         return
 
     cols = tl.arange(0, BLOCK_SIZE)
     mask = cols < HIDDEN_SIZE
+    # Preload static norm weights and residual logits before waiting on the preceding kernel.
+    w1 = tl.load(weight1_ptr + cols, mask=mask, other=0.0)
+    if READ2:
+        w2 = tl.load(weight2_ptr + cols, mask=mask, other=0.0)
+    if NUM_STREAMS == 3:
+        f1_0 = libdevice.div_rn(tl.full([], 1.0, tl.float32), 1.0 + libdevice.exp(-tl.load(read_logit1_ptr + 0).to(tl.float32)))
+        f1_1 = libdevice.div_rn(tl.full([], 1.0, tl.float32), 1.0 + libdevice.exp(-tl.load(read_logit1_ptr + 1).to(tl.float32)))
+        f1_2 = libdevice.div_rn(tl.full([], 1.0, tl.float32), 1.0 + libdevice.exp(-tl.load(read_logit1_ptr + 2).to(tl.float32)))
+        if READ2:
+            f2_0 = libdevice.div_rn(tl.full([], 1.0, tl.float32), 1.0 + libdevice.exp(-tl.load(read_logit2_ptr + 0).to(tl.float32)))
+            f2_1 = libdevice.div_rn(tl.full([], 1.0, tl.float32), 1.0 + libdevice.exp(-tl.load(read_logit2_ptr + 1).to(tl.float32)))
+            f2_2 = libdevice.div_rn(tl.full([], 1.0, tl.float32), 1.0 + libdevice.exp(-tl.load(read_logit2_ptr + 2).to(tl.float32)))
+        if WRITE:
+            wr_0 = tl.sigmoid(tl.load(write_logit_ptr + 0).to(tl.float32)) * 2.0
+            wr_1 = tl.sigmoid(tl.load(write_logit_ptr + 1).to(tl.float32)) * 2.0
+            wr_2 = tl.sigmoid(tl.load(write_logit_ptr + 2).to(tl.float32)) * 2.0
+            ret_0 = tl.fma(tl.sigmoid(-tl.load(retention_logit_ptr + 0).to(tl.float32)), -max_forget, 1.0)
+            ret_1 = tl.fma(tl.sigmoid(-tl.load(retention_logit_ptr + 1).to(tl.float32)), -max_forget, 1.0)
+            ret_2 = tl.fma(tl.sigmoid(-tl.load(retention_logit_ptr + 2).to(tl.float32)), -max_forget, 1.0)
+    if ENABLE_PDL:
+        tl.extra.cuda.gdc_wait()
+
     in_base = streams_ptr + row * streams_row_stride
     out_base = new_streams_ptr + row * new_streams_row_stride
 
@@ -376,23 +446,34 @@ def _wide_write_read_rms_norm_kernel(
     for s in tl.static_range(NUM_STREAMS):
         x = tl.load(in_base + s * streams_stream_stride + cols, mask=mask, other=0.0)
         if WRITE:
-            w_logit = tl.load(write_logit_ptr + s).to(tl.float32)
-            ret_logit = tl.load(retention_logit_ptr + s).to(tl.float32)
-            write = tl.sigmoid(w_logit) * 2.0
-            retention = tl.fma(tl.sigmoid(-ret_logit), -max_forget, 1.0)
+            if NUM_STREAMS == 3:
+                write = wr_0 if s == 0 else (wr_1 if s == 1 else wr_2)
+                retention = ret_0 if s == 0 else (ret_1 if s == 1 else ret_2)
+            else:
+                w_logit = tl.load(write_logit_ptr + s).to(tl.float32)
+                ret_logit = tl.load(retention_logit_ptr + s).to(tl.float32)
+                write = tl.sigmoid(w_logit) * 2.0
+                retention = tl.fma(tl.sigmoid(-ret_logit), -max_forget, 1.0)
             x = tl.fma(update, write, x.to(tl.float32) * retention).to(x.dtype)
-            tl.store(out_base + s * new_streams_stream_stride + cols, x, mask=mask)
-        logit1 = tl.load(read_logit1_ptr + s).to(tl.float32)
-        factor1 = libdevice.div_rn(tl.full([], 1.0, tl.float32), 1.0 + libdevice.exp(-logit1))
+            if STORE_STREAMS:
+                tl.store(out_base + s * new_streams_stream_stride + cols, x, mask=mask)
+        if NUM_STREAMS == 3:
+            factor1 = f1_0 if s == 0 else (f1_1 if s == 1 else f1_2)
+        else:
+            logit1 = tl.load(read_logit1_ptr + s).to(tl.float32)
+            factor1 = libdevice.div_rn(tl.full([], 1.0, tl.float32), 1.0 + libdevice.exp(-logit1))
         mix1 = tl.fma(factor1.to(x.dtype).to(tl.float32), x.to(tl.float32), mix1)
         if READ2:
-            logit2 = tl.load(read_logit2_ptr + s).to(tl.float32)
-            factor2 = libdevice.div_rn(tl.full([], 1.0, tl.float32), 1.0 + libdevice.exp(-logit2))
+            if NUM_STREAMS == 3:
+                factor2 = f2_0 if s == 0 else (f2_1 if s == 1 else f2_2)
+            else:
+                logit2 = tl.load(read_logit2_ptr + s).to(tl.float32)
+                factor2 = libdevice.div_rn(tl.full([], 1.0, tl.float32), 1.0 + libdevice.exp(-logit2))
             mix2 = tl.fma(factor2.to(x.dtype).to(tl.float32), x.to(tl.float32), mix2)
 
     _rms_norm_and_store(
         mix1,
-        weight1_ptr,
+        w1,
         out1_ptr,
         q1_ptr,
         scale_rows1_ptr,
@@ -407,11 +488,14 @@ def _wide_write_read_rms_norm_kernel(
         K_TILES,
         STORE_NORMED1,
         QUANTIZE1,
+        WRITE_SCALE_ROWS,
     )
+    if ENABLE_PDL:
+        tl.extra.cuda.gdc_launch_dependents()
     if READ2:
         _rms_norm_and_store(
             mix2,
-            weight2_ptr,
+            w2,
             out2_ptr,
             q2_ptr,
             scale_rows2_ptr,
@@ -426,6 +510,7 @@ def _wide_write_read_rms_norm_kernel(
             K_TILES,
             STORE_NORMED2,
             QUANTIZE2,
+            WRITE_SCALE_ROWS,
         )
 
 
@@ -467,12 +552,16 @@ def expand_embedding(
         return out
     block_size = triton.next_power_of_2(hidden)
     grid = (tokens, 1, 1)
+    use_pdl = supports_triton_pdl(x.device)
     options = dict(
         HIDDEN_SIZE=hidden,
         NUM_STREAMS=num_streams,
         BLOCK_SIZE=block_size,
+        ENABLE_PDL=use_pdl,
         num_warps=_num_warps_for_block(block_size, tokens),
     )
+    if use_pdl:
+        options["launch_pdl"] = True
     args = (x, out, x.stride(0), out.stride(0), out.stride(1))
     if torch.compiler.is_compiling():
         launch_triton(_expand_embedding_kernel, None, args, grid, **options)
@@ -570,6 +659,8 @@ def _launch_fused_wide(
     retention_logit: torch.Tensor | None = None,
     max_forget: float = 0.1,
     out_streams: torch.Tensor | None = None,
+    write_scale_rows: bool = True,
+    store_streams: bool = True,
 ) -> tuple[
     torch.Tensor,
     torch.Tensor | None,
@@ -706,6 +797,7 @@ def _launch_fused_wide(
         float(eps_2),
         float(max_forget) if write else 0.0,
     )
+    use_pdl = supports_triton_pdl(streams.device)
     options = dict(
         NUM_STREAMS=num_streams,
         HIDDEN_SIZE=hidden,
@@ -718,9 +810,14 @@ def _launch_fused_wide(
         QUANTIZE2=quantize2,
         WRITE=write,
         EXTRA_UPDATE=extra_update is not None,
+        WRITE_SCALE_ROWS=bool(write_scale_rows),
+        ENABLE_PDL=use_pdl,
+        STORE_STREAMS=bool(store_streams),
         num_warps=_num_warps_for_block(block_size, tokens),
         enable_fp_fusion=False,
     )
+    if use_pdl:
+        options["launch_pdl"] = True
     grid = (num_rows, 1, 1)
     if torch.compiler.is_compiling():
         launch_triton(_wide_write_read_rms_norm_kernel, None, args, grid, **options)
@@ -739,6 +836,7 @@ def read_rms_norm(
     store_normed: bool = True,
     out: torch.Tensor | None = None,
     mxfp8_out: MXFP8Activation | None = None,
+    write_scale_rows: bool = True,
 ) -> torch.Tensor | tuple[torch.Tensor | None, MXFP8Activation]:
     """Read ``sum_s sigmoid(r_s) * R_s`` and apply RMSNorm, with optional fused MXFP8 output.
 
@@ -754,6 +852,7 @@ def read_rms_norm(
         emit_mxfp8_1=emit_mxfp8,
         out_1=out,
         mxfp8_out_1=mxfp8_out,
+        write_scale_rows=write_scale_rows,
     )
     if emit_mxfp8:
         assert mx_1 is not None
@@ -807,6 +906,7 @@ def write_and_dual_read_norm(
     mxfp8_out_1: MXFP8Activation | None = None,
     out_2: torch.Tensor | None = None,
     mxfp8_out_2: MXFP8Activation | None = None,
+    write_scale_rows: bool = True,
 ) -> tuple[
     torch.Tensor,
     tuple[torch.Tensor | None, MXFP8Activation | None],
@@ -843,6 +943,7 @@ def write_and_dual_read_norm(
         retention_logit=retention_logit,
         max_forget=max_forget,
         out_streams=out_streams,
+        write_scale_rows=write_scale_rows,
     )
     second = (res_out_2, res_mx_2) if read_logit_2 is not None else None
     return new_streams, (res_out_1, res_mx_1), second
@@ -870,6 +971,8 @@ class PreparedWideWriteDualRead:
         eps_2: float = 1e-5,
         store_normed_2: bool = True,
         emit_mxfp8_2: bool = False,
+        write_scale_rows: bool = True,
+        store_streams: bool = True,
     ) -> None:
         tokens, num_streams, hidden, row_stride, stream_stride = _validate_streams(streams)
         self.tokens = tokens
@@ -877,6 +980,7 @@ class PreparedWideWriteDualRead:
         self.hidden = hidden
         self.write = update is not None
         self.extra_update = extra_update is not None
+        self.store_streams = bool(store_streams)
         self.read2 = read_logit_2 is not None
         self.max_forget = float(max_forget)
         self.eps_1 = float(eps_1)
@@ -885,6 +989,7 @@ class PreparedWideWriteDualRead:
         self.emit_mxfp8_1 = bool(emit_mxfp8_1)
         self.store_normed_2 = bool(self.read2 and store_normed_2)
         self.emit_mxfp8_2 = bool(self.read2 and emit_mxfp8_2)
+        self.write_scale_rows = bool(write_scale_rows)
 
         self.read_logit_1 = read_logit_1.contiguous()
         self.norm_weight_1 = norm_weight_1.contiguous()
@@ -896,6 +1001,7 @@ class PreparedWideWriteDualRead:
         num_rows = ((tokens + 127) // 128) * 128 if (self.emit_mxfp8_1 or self.emit_mxfp8_2) else tokens
         block_size = triton.next_power_of_2(hidden)
         k_tiles = (hidden + 127) // 128
+        use_pdl = supports_triton_pdl(streams.device)
         self.grid = (num_rows, 1, 1)
         self.options = dict(
             NUM_STREAMS=num_streams,
@@ -909,9 +1015,14 @@ class PreparedWideWriteDualRead:
             QUANTIZE2=self.emit_mxfp8_2,
             WRITE=self.write,
             EXTRA_UPDATE=self.extra_update,
+            WRITE_SCALE_ROWS=self.write_scale_rows,
+            ENABLE_PDL=use_pdl,
+            STORE_STREAMS=self.store_streams,
             num_warps=_num_warps_for_block(block_size, tokens),
             enable_fp_fusion=False,
         )
+        if use_pdl:
+            self.options["launch_pdl"] = True
 
         # Warm up specialization with declaration-shaped temporary views.
         dev = streams.device

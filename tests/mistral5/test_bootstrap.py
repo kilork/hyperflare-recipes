@@ -945,7 +945,8 @@ def test_conv_state_for_batch_matches_max_draft_tokens_cpu(monkeypatch, max_draf
     ctx.weights = SimpleNamespace(config=cfg, shard=TensorParallelShard(0, 1))
     ctx.pool = pool
     ctx.max_width = max_draft_tokens + 1
-    ctx.conv_states_by_batch = {}
+    ctx.max_conv_batch = 2
+    ctx.shared_conv_state = None
     ctx._gdp_conv_views = tuple(state.conv_state for state in pool.gdp_states())
 
     state = ctx.conv_state_for_batch(batch=2, max_width=2)
@@ -990,17 +991,21 @@ def test_context_shards_mapping_cpu(world: int) -> None:
     totals = sum(s.local_tokens(lengths) for s in shards)
     assert torch.equal(totals, lengths)
 
-    # Every global token position maps to exactly one rank with consistent page/slot indexing.
+    # Every global token position maps to exactly one rank with consistent grouped-superpage indexing (GROUP=16).
+    from hyperflare_recipes.recipes.mistral5.dcp import GROUP_TOKENS
+
     pt = PAGE_TOKENS * world
     pages = torch.tensor([[3, 7, 11]], dtype=torch.int32)
     positions = torch.arange(pt * 2 + 13, dtype=torch.int64)
     for rank, shard in enumerate(shards):
         slots = shard.token_slots(positions, pages)
         for pos in range(positions.numel()):
-            owner = pos % world
+            grp = pos // GROUP_TOKENS
+            owner = grp % world
             if owner == rank:
                 logical_page = pos // pt
-                local_in_page = (pos % pt) // world
+                local_idx = (grp // world) * GROUP_TOKENS + (pos % GROUP_TOKENS)
+                local_in_page = local_idx % PAGE_TOKENS
                 expected = int(pages[0, logical_page].item()) * PAGE_TOKENS + local_in_page
                 assert int(slots[pos].item()) == expected
             else:
@@ -1301,7 +1306,11 @@ def test_clamped_relu2_mxfp8_kernel_parity_cuda(tokens: int, width: int) -> None
     """_clamped_relu2_mxfp8_kernel matches clamped_relu2 + b12x quantize_dense_rows bit-for-bit."""
     from b12x.quantization import mxfp8
 
-    from hyperflare_recipes.recipes.mistral5.mlp import _clamped_relu2_mxfp8_kernel, clamped_relu2
+    from hyperflare_recipes.recipes.mistral5.mlp import (
+        _clamped_relu2_mxfp8_kernel,
+        _mxfp8_block_cols,
+        clamped_relu2,
+    )
     from hyperflare_recipes.recipes.mistral5.wide_residual import allocate_mxfp8_activation
 
     device = torch.device("cuda")
@@ -1326,7 +1335,7 @@ def test_clamped_relu2_mxfp8_kernel_parity_cuda(tokens: int, width: int) -> None
 
     fused_mx = allocate_mxfp8_activation(tokens, width, device)
     fused_mx.scale_mma.zero_()
-    block_cols = 1024 if width % 1024 == 0 else (512 if width % 512 == 0 else 128)
+    block_cols = _mxfp8_block_cols(width)
     k_tiles = width // 128
     padded_rows = ((tokens + 127) // 128) * 128
     _clamped_relu2_mxfp8_kernel[(padded_rows, width // block_cols, 1)](
@@ -1341,6 +1350,7 @@ def test_clamped_relu2_mxfp8_kernel_parity_cuda(tokens: int, width: int) -> None
         WIDTH=width,
         K_TILES=k_tiles,
         BLOCK_COLS=block_cols,
+        WRITE_SCALE_ROWS=True,
         num_warps=4,
     )
     torch.cuda.synchronize()
@@ -1358,6 +1368,30 @@ def test_clamped_relu2_mxfp8_kernel_parity_cuda(tokens: int, width: int) -> None
         for g in range(k_tiles * 4):
             off = (r // 128) * (k_tiles * 512) + (g // 4) * 512 + (r % 32) * 16 + ((r % 128) // 32) * 4 + (g % 4)
             assert int(fused_mma[off].item()) == 127
+
+    # WRITE_SCALE_ROWS=False skips scale_rows writes while preserving values and scale_mma.
+    no_rows_mx = allocate_mxfp8_activation(tokens, width, device)
+    no_rows_mx.scale_rows.fill_(0xA5)
+    no_rows_mx.scale_mma.zero_()
+    _clamped_relu2_mxfp8_kernel[(padded_rows, width // block_cols, 1)](
+        x,
+        no_rows_mx.values,
+        no_rows_mx.scale_rows,
+        no_rows_mx.scale_mma,
+        int(x.stride(0)),
+        tokens,
+        clamp_scale,
+        1.0 / clamp_scale,
+        WIDTH=width,
+        K_TILES=k_tiles,
+        BLOCK_COLS=block_cols,
+        WRITE_SCALE_ROWS=False,
+        num_warps=4,
+    )
+    torch.cuda.synchronize()
+    assert torch.equal(no_rows_mx.values.view(torch.uint8), ref_mx.values.view(torch.uint8))
+    assert (no_rows_mx.scale_rows == 0xA5).all()
+    assert torch.equal(no_rows_mx.scale_mma.view(-1), fused_mx.scale_mma.view(-1))
 
 
 @pytest.mark.skipif(
@@ -2921,11 +2955,13 @@ def test_mtp_rightsized_lane_capacities_and_buffer_slicing_cpu() -> None:
     assert _absorb_capacities(cfg_default, slots_default) == (
         1,
         2,
+        3,
         4,
         6,
         8,
         12,
         16,
+        18,
         24,
         32,
         256,
@@ -2950,6 +2986,7 @@ def test_mtp_rightsized_lane_capacities_and_buffer_slicing_cpu() -> None:
     assert _absorb_capacities(cfg_capped, slots_capped) == (
         1,
         2,
+        3,
         4,
         6,
         8,
@@ -3304,7 +3341,7 @@ def test_draft_tokens_up_to_7_config_and_planning_cpu() -> None:
     cfg_7 = PreparationConfig(parameters=params_7, devices=(0,))
     assert cfg_7.mtp is True
     assert cfg_7.max_draft_tokens == 7
-    assert cfg_7.speculative_widths == (1, 2, 4, 8)
+    assert cfg_7.speculative_widths == (1, 2, 3, 4, 5, 8)
     assert (8, 8) in cfg_7.speculative_shapes
     assert cfg_7.completion_token_capacity == 8
 
@@ -3481,7 +3518,7 @@ def test_gdp_quantization_parameters_and_planning_cpu(tmp_path, world_size: int)
         _mxfp8_gdp_weight_savings,
     )
 
-    expected_savings = {1: 1_840_250_880, 2: 920_125_440, 4: 460_062_720}
+    expected_savings = {1: 1_901_592_576, 2: 950_796_288, 4: 475_398_144}
     assert _mxfp8_gdp_weight_savings(world_size) == expected_savings[world_size]
 
     cfg_path = tmp_path / "flare.toml"

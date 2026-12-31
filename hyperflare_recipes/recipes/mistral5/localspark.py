@@ -29,6 +29,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 import torch
+from torch._subclasses.fake_tensor import is_fake
+from torch.fx.experimental.proxy_tensor import get_proxy_mode
 import triton
 import triton.language as tl
 from b12x.preparation import PreparationSession, get_active_sm_count
@@ -156,6 +158,23 @@ class LocalMTPPool:
             raise ValueError(
                 f"LocalMTPPool requires unit head-dimension stride, got stride {self.local_k.stride()}"
             )
+        if self.local_k.stride(0) % 16 != 0 or self.local_k.stride(1) % 16 != 0:
+            raise ValueError(
+                f"LocalMTPPool requires 16-element-aligned row and slot strides, "
+                f"got stride {self.local_k.stride()}"
+            )
+        if not torch.compiler.is_compiling() and get_proxy_mode() is None:
+            for name, tensor in (("local_k", self.local_k), ("local_v", self.local_v)):
+                if (
+                    not tensor.is_meta
+                    and not is_fake(tensor)
+                    and tensor.numel() > 0
+                    and tensor.data_ptr() % 16 != 0
+                ):
+                    raise ValueError(
+                        f"LocalMTPPool {name} requires 16-byte-aligned storage, "
+                        f"got data_ptr={tensor.data_ptr()}"
+                    )
         if int(self.local_k.shape[0]) < 1:
             raise ValueError("LocalMTPPool requires at least one state row")
         if int(self.local_k.shape[1]) != self.window_size:
@@ -406,8 +425,16 @@ def _gkv_fp8_splitk_attn_kernel(
         tl.store(partial_m_ptr + out_ml_base + h, neg_inf)
         tl.store(partial_l_ptr + out_ml_base + h, zeros_16)
         zeros_o = tl.zeros((16, 128), dtype=tl.float32)
-        tl.store(partial_o_ptr + out_o_base + h[:, None] * 256 + d[None, :], zeros_o)
-        tl.store(partial_o_ptr + out_o_base + h[:, None] * 256 + (128 + d[None, :]), zeros_o)
+        tl.store(
+            partial_o_ptr + out_o_base + h[:, None] * 256 + d[None, :],
+            zeros_o,
+            eviction_policy="evict_first",
+        )
+        tl.store(
+            partial_o_ptr + out_o_base + h[:, None] * 256 + (128 + d[None, :]),
+            zeros_o,
+            eviction_policy="evict_first",
+        )
         return
 
     split_end = tl.minimum(split_start + CHUNK_K, k_limit)
@@ -518,7 +545,12 @@ def _gkv_sink_reduce_kernel(
     inv_l = tl.where(l_total > 0.0, 1.0 / l_total, 0.0)
 
     o_base = (b * SPLITS + s_idx[:, None]) * (16 * HEAD_DIM) + h * HEAD_DIM + d[None, :]
-    o_partials = tl.load(partial_o_ptr + o_base, mask=valid_s[:, None], other=0.0)
+    o_partials = tl.load(
+        partial_o_ptr + o_base,
+        mask=valid_s[:, None],
+        other=0.0,
+        eviction_policy="evict_first",
+    )
     o_sum = tl.sum(o_partials * ws[:, None], axis=0)
     tl.store(out_ptr + (b * 16 + h) * HEAD_DIM + d, (o_sum * inv_l).to(tl.bfloat16))
 
@@ -635,7 +667,11 @@ def _pack_absorb_local_batch_kernel(
     tl.store(dst_hidden_ptr + flat * DIM + cols, tl.where(active, h, 0.0).to(tl.bfloat16), mask=d_mask)
 
 
-@triton.jit(do_not_specialize=["lk_row_stride", "lk_slot_stride"])
+# ``LocalMTPPool`` enforces 16-element-aligned ``lk_row_stride`` and
+# ``lk_slot_stride`` plus 16-byte-aligned K/V base pointers, allowing Triton
+# divisibility specialization to emit zero-SMEM coalesced vector stores instead
+# of scalar ``st.global.b16`` through a 512 B SMEM bounce buffer.
+@triton.jit
 def _write_local_ring_kv_kernel(
     qkv_ptr,
     state_rows_ptr,
@@ -660,13 +696,19 @@ def _write_local_ring_kv_kernel(
     d = tl.arange(0, BLOCK_D)
     mask = d < HEAD_DIM
     dst_off = state_row * lk_row_stride + slot * lk_slot_stride + d
-    k = tl.load(qkv_ptr + row * qkv_stride + Q_SIZE + d, mask=mask, other=0.0)
-    v = tl.load(qkv_ptr + row * qkv_stride + Q_SIZE + HEAD_DIM + d, mask=mask, other=0.0)
+    k = tl.load(qkv_ptr + row * qkv_stride + Q_SIZE + d, mask=mask, other=0.0, eviction_policy="evict_first")
+    v = tl.load(qkv_ptr + row * qkv_stride + Q_SIZE + HEAD_DIM + d, mask=mask, other=0.0, eviction_policy="evict_first")
     tl.store(local_k_ptr + dst_off, k, mask=mask)
     tl.store(local_v_ptr + dst_off, v, mask=mask)
 
 
-@triton.jit(do_not_specialize=["step_idx", "lk_row_stride", "lk_slot_stride"])
+# Keep only ``step_idx`` unspecialized (varies 0..MAX_DEPTH-1 across launches);
+# ``LocalMTPPool`` enforces 16-element-aligned ``lk_row_stride`` and
+# ``lk_slot_stride`` (covering both contiguous buffers and 128-element / 256-byte
+# row-strided ``Mistral5StatePool`` views) plus 16-byte-aligned base pointers, so
+# ``tt.divisibility=16`` enables 128-bit pipelined ``cp.async.cg.shared.global``
+# loads instead of 16-bit scalar ``ld.global.b16``.
+@triton.jit(do_not_specialize=["step_idx"])
 def _local_window_mqa_bf16_kernel(
     qkv_ptr,             # [B, Q_SIZE + 512] BF16 (reads Q and K/V for step_idx)
     local_k_ptr,         # [state_rows, WINDOW_SIZE, 256] BF16
