@@ -770,6 +770,53 @@ def test_host_allocator_fallback_and_local_channel_sizing(monkeypatch):
     assert bootstrap._unique_resources(a, b, a, None, c) == (a, b, c)
 
 
+def test_local_dflash_gather_specs_keep_shortlist_collectives_when_nvfp4():
+    from types import SimpleNamespace
+    from hyperflare_recipes.recipes.muse_glimmer import bootstrap
+
+    draft = SimpleNamespace(text={
+        "hidden_size": 256,
+        "dflash_config": {
+            "conv_kernel_size": 4,
+            "conv_group_size": 64,
+            "selector_top_k": 12,
+        },
+    })
+    rows = {
+        "shortlist": 32,
+        "target_topk": 4,
+        "logprob": 4,
+        "vocabulary": 4,
+        "embedding": 2048,
+    }
+    dense = bootstrap._local_dflash_gather_specs(
+        SimpleNamespace(dflash=True, draft_body_quantization=None),
+        draft,
+        rows,
+        draft_rows=32,
+        world_size=2,
+    )
+    quantized = bootstrap._local_dflash_gather_specs(
+        SimpleNamespace(dflash=True, draft_body_quantization="nvfp4"),
+        draft,
+        rows,
+        draft_rows=32,
+        world_size=2,
+    )
+    assert dense["convolution"] == (32, 2 * 4 * (256 // 64))
+    assert "convolution" not in quantized
+    assert set(quantized) == {"shortlist", "target_topk", "logprob"}
+    for specs in (dense, quantized):
+        assert specs["shortlist"] == (32, 128)
+        assert specs["target_topk"][0] == specs["logprob"][0] == 4
+        assert specs["target_topk"][1] > 0
+        assert specs["logprob"][1] > 0
+    assert bootstrap._local_dflash_gather_specs(
+        SimpleNamespace(dflash=False, draft_body_quantization=None), draft, rows,
+        draft_rows=32, world_size=2,
+    ) == {}
+
+
 def test_host_vision_formats_use_real_direct_weight_loader(tmp_path):
     from types import SimpleNamespace
     from hyperflare_recipes.components.weights import DirectWeightLoader

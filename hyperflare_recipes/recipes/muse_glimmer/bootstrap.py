@@ -240,6 +240,36 @@ def _local_channel_rows(config: PreparationConfig, *, draft_rows: int, tokens: i
     }
 
 
+def _local_dflash_gather_specs(
+    config: PreparationConfig,
+    draft,
+    channel_rows: dict[str, int],
+    *,
+    draft_rows: int,
+    world_size: int,
+) -> dict[str, tuple[int, int]]:
+    from hyperflare_recipes.components.dflash2_geometry import conv_channels
+    from hyperflare_recipes.components.vocabulary_logprobs import _SUMMARY as LOGPROB_SUMMARY
+    from hyperflare_recipes.components.vocabulary_topk import (
+        bounded_vocabulary_top_k,
+        topk_packet_bf16_cols,
+    )
+
+    specs: dict[str, tuple[int, int]] = {}
+    if not config.dflash:
+        return specs
+    if config.draft_body_quantization != "nvfp4":
+        specs["convolution"] = (draft_rows, conv_channels(draft))
+    top_k = bounded_vocabulary_top_k(RECIPE.sampling_defaults, capacity=64)
+    selector_top_k = draft.text["dflash_config"]["selector_top_k"]
+    shortlist_cols = ((selector_top_k * 4 + 63) // 64) * 64
+    topk_cols = topk_packet_bf16_cols(top_k)
+    specs["shortlist"] = (channel_rows["shortlist"], shortlist_cols * world_size)
+    specs["target_topk"] = (channel_rows["target_topk"], topk_cols * world_size)
+    specs["logprob"] = (channel_rows["logprob"], LOGPROB_SUMMARY * 2 * world_size)
+    return specs
+
+
 def prepare(snapshot, config: PreparationConfig, *, progress=None, core_storage=None) -> PreparedModel:
     """Single-GPU (TP1) Muse-Glimmer preparation entry point."""
     if len(config.devices) != 1:
@@ -384,12 +414,6 @@ def prepare_rank(snapshot, config: PreparationConfig, *, rank: int, group, progr
                     create_all_reduce_runtime,
                     create_prefill_dma_all_reduce_runtime,
                 )
-                from hyperflare_recipes.components.vocabulary_logprobs import _SUMMARY as LOGPROB_SUMMARY
-                from hyperflare_recipes.components.vocabulary_topk import (
-                    bounded_vocabulary_top_k,
-                    topk_packet_bf16_cols,
-                )
-
                 ipc = None if core_storage is None else core_storage.peer_storage
                 dma_collective = None
                 if config.prefill_chunk_size >= DMA_PREFILL_TOKENS:
@@ -429,40 +453,30 @@ def prepare_rank(snapshot, config: PreparationConfig, *, rank: int, group, progr
                     columns=weights.config.hidden,
                     ipc=ipc,
                 )
-                if config.dflash and config.draft_body_quantization != "nvfp4":
-                    from hyperflare_recipes.components.dflash2_geometry import conv_channels
-
+                gather_specs = _local_dflash_gather_specs(
+                    config,
+                    weights.config.draft,
+                    channel_rows,
+                    draft_rows=draft_rows,
+                    world_size=world_size,
+                )
+                if "convolution" in gather_specs:
+                    rows, columns = gather_specs["convolution"]
                     convolution_collective = create_all_gather_runtime(
-                        group,
-                        device,
-                        max_rows=draft_rows,
-                        columns=conv_channels(weights.config.draft),
-                        ipc=ipc,
+                        group, device, max_rows=rows, columns=columns, ipc=ipc
                     )
-                    top_k = bounded_vocabulary_top_k(RECIPE.sampling_defaults, capacity=64)
-                    selector_top_k = weights.config.draft.text["dflash_config"]["selector_top_k"]
-                    shortlist_cols = ((selector_top_k * 4 + 63) // 64) * 64
-                    topk_cols = topk_packet_bf16_cols(top_k)
+                if "shortlist" in gather_specs:
+                    rows, columns = gather_specs["shortlist"]
                     shortlist_collective = create_all_gather_runtime(
-                        group,
-                        device,
-                        max_rows=channel_rows["shortlist"],
-                        columns=shortlist_cols * world_size,
-                        ipc=ipc,
+                        group, device, max_rows=rows, columns=columns, ipc=ipc
                     )
+                    rows, columns = gather_specs["target_topk"]
                     target_topk_collective = create_all_gather_runtime(
-                        group,
-                        device,
-                        max_rows=channel_rows["target_topk"],
-                        columns=topk_cols * world_size,
-                        ipc=ipc,
+                        group, device, max_rows=rows, columns=columns, ipc=ipc
                     )
+                    rows, columns = gather_specs["logprob"]
                     logprob_collective = create_all_gather_runtime(
-                        group,
-                        device,
-                        max_rows=channel_rows["logprob"],
-                        columns=LOGPROB_SUMMARY * 2 * world_size,
-                        ipc=ipc,
+                        group, device, max_rows=rows, columns=columns, ipc=ipc
                     )
         from .decoder import mlp_activation_ladder
         identity = hashlib.sha256(
