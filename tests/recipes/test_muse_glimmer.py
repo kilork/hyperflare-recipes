@@ -646,7 +646,7 @@ def test_host_vision_loader_single_slab_mixed_formats(monkeypatch):
             return str(source.dtype).removeprefix("torch.")
 
     loader = FakeLoader()
-    monkeypatch.setattr(vision, "DirectWeightLoader", lambda *args, **kwargs: loader)
+    monkeypatch.setattr(vision, "GlimmerLoader", lambda *args, **kwargs: loader)
     monkeypatch.setattr(vision, "permute_patch_embedding_weight", lambda tensor: tensor)
     allocations = []
 
@@ -711,7 +711,7 @@ def test_host_vision_loader_single_slab_mixed_formats(monkeypatch):
     bad_sources[f"{base}.mlp.fc1.weight"] = torch.zeros(2, 8, dtype=torch.bfloat16)
     bad_loader = FakeLoader()
     bad_loader._sources = bad_sources
-    monkeypatch.setattr(vision, "DirectWeightLoader", lambda *args, **kwargs: bad_loader)
+    monkeypatch.setattr(vision, "GlimmerLoader", lambda *args, **kwargs: bad_loader)
     with pytest.raises(ValueError, match="invalid W4A16_NVFP4"):
         vision.VisionWeights._load_host(
             None, config, torch.device("cpu"), progress=None, host_allocator=allocate
