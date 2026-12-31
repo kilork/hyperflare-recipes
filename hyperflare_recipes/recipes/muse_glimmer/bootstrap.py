@@ -356,6 +356,7 @@ def prepare_rank(snapshot, config: PreparationConfig, *, rank: int, group, progr
         coordinator = CollectivePreparation(group) if group is not None else None
         collective = prefill_collective = vocabulary_collective = embedding_collective = None
         shortlist_collective = target_topk_collective = logprob_collective = None
+        convolution_collective = None
         if coordinator is not None:
             local_vocab = weights.config.vocabulary_partition(shard)[2]
             if coordinator.spans_hosts:
@@ -376,6 +377,7 @@ def prepare_rank(snapshot, config: PreparationConfig, *, rank: int, group, progr
                 )
                 prefill_collective = vocabulary_collective = embedding_collective = collective
                 shortlist_collective = target_topk_collective = logprob_collective = collective
+                convolution_collective = collective
             else:
                 from hyperflare_recipes.components.collectives import (
                     create_all_gather_runtime,
@@ -428,6 +430,15 @@ def prepare_rank(snapshot, config: PreparationConfig, *, rank: int, group, progr
                     ipc=ipc,
                 )
                 if config.dflash:
+                    from hyperflare_recipes.components.dflash2_geometry import conv_channels
+
+                    convolution_collective = create_all_gather_runtime(
+                        group,
+                        device,
+                        max_rows=draft_rows,
+                        columns=conv_channels(weights.config.draft),
+                        ipc=ipc,
+                    )
                     top_k = bounded_vocabulary_top_k(RECIPE.sampling_defaults, capacity=64)
                     selector_top_k = weights.config.draft.text["dflash_config"]["selector_top_k"]
                     shortlist_cols = ((selector_top_k * 4 + 63) // 64) * 64
@@ -581,6 +592,7 @@ def prepare_rank(snapshot, config: PreparationConfig, *, rank: int, group, progr
                 target_topk_runtime=target_topk_collective,
                 logprob_runtime=logprob_collective,
                 result_runtime=embedding_collective,
+                convolution_runtime=convolution_collective,
                 replicated_convolutions=config.draft_body_quantization == "nvfp4",
                 coordinator=coordinator,
                 verification_width=max(config.speculative_widths),

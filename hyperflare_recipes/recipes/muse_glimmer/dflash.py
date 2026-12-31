@@ -33,6 +33,7 @@ class SpeculativePreparation(DFlash2Preparation):
         target_topk_runtime=None,
         logprob_runtime=None,
         result_runtime=None,
+        convolution_runtime=None,
         replicated_convolutions: bool = False,
         **kwargs,
     ):
@@ -54,6 +55,10 @@ class SpeculativePreparation(DFlash2Preparation):
             vocabulary_top_k=top_k,
             valid_vocabulary=weights.config.vocabulary,
             head_activation_mode=projection_activation_mode(draft_head),
-            convolution_runtime=None if replicated_convolutions else embedding_runtime,
+            convolution_runtime=(
+                None
+                if replicated_convolutions
+                else embedding_runtime if convolution_runtime is None else convolution_runtime
+            ),
             **kwargs,
         )
