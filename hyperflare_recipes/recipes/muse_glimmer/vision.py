@@ -18,6 +18,7 @@ from b12x.preparation import PreparationSession
 
 from hyperflare_recipes.components.linear import prepare_projection
 from hyperflare_recipes.components.vision_staging import stage_copies
+from hyperflare_recipes.components.weights import DirectWeightLoader
 from hyperflare_recipes.components.varlen_attention import PreparedVarlenAttention
 from .attention import projection_activation_mode
 from .weights import GlimmerLoader
