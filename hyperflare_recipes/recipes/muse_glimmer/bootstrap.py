@@ -429,7 +429,7 @@ def prepare_rank(snapshot, config: PreparationConfig, *, rank: int, group, progr
                     columns=weights.config.hidden,
                     ipc=ipc,
                 )
-                if config.dflash:
+                if config.dflash and config.draft_body_quantization != "nvfp4":
                     from hyperflare_recipes.components.dflash2_geometry import conv_channels
 
                     convolution_collective = create_all_gather_runtime(
@@ -938,6 +938,7 @@ def prepare_rank(snapshot, config: PreparationConfig, *, rank: int, group, progr
         shortlist_collective,
         target_topk_collective,
         logprob_collective,
+        convolution_collective,
     )
     disposable = [
         prefill_storage,
