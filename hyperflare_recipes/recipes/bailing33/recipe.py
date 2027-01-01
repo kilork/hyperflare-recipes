@@ -232,8 +232,8 @@ RECIPE = Recipe(
     checkpoints=(
         Checkpoint(
             alias="ling-3.3-flash-mxfp4",
-            repository="/data/models/Ling-3.3-flash-MXFP4",
-            revision="local",
+            repository="inclusionAI/Ling-3.3-flash-mxfp4",
+            revision="c2e02f51c399ed6bca641dc784f7b7ea19f12217",
             architecture="BailingMoeV3VLForConditionalGeneration",
             stored_bytes=309_829_402_720,
             device_bytes=309_829_402_720,
