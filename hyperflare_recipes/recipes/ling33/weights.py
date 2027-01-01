@@ -647,8 +647,24 @@ def load_ling33_weights(
                 )
 
                 exp_lim = cfg.expert_swiglu_limits[idx]
+                act_mode = "a16" if exp_lim is not None else "a8"
+                if exp_lim is not None:
+                    # Newer b12x releases support A8 activations with post-SiLU SwiGLU
+                    # clamping. Prefer A8 when the installed planning guard accepts it,
+                    # falling back to A16 on older kernels.
+                    try:
+                        fused_moe.ActivationSpec(
+                            mode="a8",
+                            nonlinearity="silu",
+                            io_dtype=torch.bfloat16,
+                            swiglu_limit=exp_lim,
+                            swiglu_clamp_after_silu=True,
+                        )
+                        act_mode = "a8"
+                    except ValueError:
+                        pass
                 act_spec = fused_moe.ActivationSpec(
-                    mode="a16" if exp_lim is not None else "a8",
+                    mode=act_mode,
                     nonlinearity="silu",
                     io_dtype=torch.bfloat16,
                     swiglu_limit=exp_lim,
