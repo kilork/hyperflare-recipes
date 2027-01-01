@@ -648,6 +648,7 @@ class BailingWeightLoader(DirectWeightLoader):
                 swiglu_clamp_after_silu=clamp_after_silu,
                 scale_compression=self.scale_compression,
                 projection_names=("up_proj", "gate_proj", "down_proj"),
+                scale_name=self.config.expert_scale_name,
                 activation_mode=act_mode,
             )
         elif fmt == "nvfp4":
@@ -737,6 +738,7 @@ class BailingWeightLoader(DirectWeightLoader):
         expert_format: str,
         layer_group_size: tuple[int, ...] | list[int],
         first_k_dense_replace: int,
+        expert_scale_name: str = "weight_scale",
     ) -> None:
         """Pure-CPU checkpoint tensor schema validator usable without CUDA hardware."""
         if expert_format not in ("mxfp4", "nvfp4", "mxfp8", "block_fp8"):
@@ -800,8 +802,12 @@ class BailingWeightLoader(DirectWeightLoader):
                     ):
                         base = f"{prefix}.mlp.experts.{e}.{proj}"
                         if expert_format == "mxfp4":
-                            _require(f"{base}.weight", (rows, cols // 2), ("U8", "torch.uint8"))
-                            _require(f"{base}.weight_scale", (rows, cols // 32), ("U8", "F8_E8M0", "torch.uint8", "torch.float8_e8m0fnu"))
+                            _require(f"{base}.weight", (rows, cols // 2), ("U8", "I8", "torch.uint8", "torch.int8"))
+                            _require(
+                                f"{base}.{expert_scale_name}",
+                                (rows, cols // 32),
+                                ("U8", "F8_E8M0", "torch.uint8", "torch.float8_e8m0fnu"),
+                            )
                         elif expert_format == "mxfp8":
                             _require(f"{base}.weight", (rows, cols), ("F8_E4M3", "torch.float8_e4m3fn"))
                             _require(f"{base}.weight_scale", (rows, cols // 32), ("U8", "F8_E8M0", "torch.uint8", "torch.float8_e8m0fnu"))

@@ -194,6 +194,19 @@ class Bailing33Config:
             raise ValueError("Ling-3.3-Flash requires dynamic E4M3 block-FP8 dense projections")
         store_dtype = quant.get("store_dtype", quant.get("expert_format"))
         if store_dtype is None:
+            routed_method = quant.get("routed_experts_quant_method")
+            if routed_method is not None:
+                if routed_method != "mxfp4":
+                    raise ValueError(
+                        f"unsupported Ling-3.3-Flash routed_experts_quant_method: {routed_method!r}"
+                    )
+                if quant.get("routed_experts_group_size", 32) != 32:
+                    raise ValueError("Ling-3.3-Flash MXFP4 experts require group size 32")
+                if quant.get("routed_experts_weight_dtype", "e2m1") != "e2m1":
+                    raise ValueError("Ling-3.3-Flash MXFP4 experts require e2m1 weights")
+                if quant.get("routed_experts_scale_dtype", "e8m0") != "e8m0":
+                    raise ValueError("Ling-3.3-Flash MXFP4 experts require e8m0 scales")
+                return "mxfp4"
             return "block_fp8"
         if store_dtype == "mxfp4":
             if quant.get("mxfp4_block_size", quant.get("expert_block_size", 32)) != 32:
@@ -208,6 +221,18 @@ class Bailing33Config:
                 raise ValueError("Ling-3.3-Flash NVFP4 experts require block size 16")
             return "nvfp4"
         raise ValueError(f"unsupported Ling-3.3-Flash expert store_dtype: {store_dtype!r}")
+
+    @property
+    def expert_scale_name(self) -> str:
+        """Checkpoint tensor suffix for routed expert block scales."""
+        quant = self.quantization
+        if (
+            self.expert_format == "mxfp4"
+            and quant.get("store_dtype") is None
+            and quant.get("routed_experts_quant_method") == "mxfp4"
+        ):
+            return "weight_scale_inv"
+        return "weight_scale"
 
     @property
     def num_hidden_layers(self) -> int:
