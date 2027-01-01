@@ -19,7 +19,10 @@ from __future__ import annotations
 import torch
 import triton
 import triton.language as tl
-from b12x.preparation import get_active_sm_count
+try:
+    from b12x.preparation import get_active_sm_count
+except ImportError:
+    from b12x._lib.utils.device import get_active_sm_count
 
 from ignition.components.sampling import RUNNING
 from ignition.preparation.persistent import persistent_copy
